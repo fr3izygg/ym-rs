@@ -168,14 +168,11 @@ fn palette_for(mode: u8) -> ThemePalette {
 // Dark constants for aurora/immersive cinema overlays
 #[allow(dead_code)]
 const C_BG: COLORREF = rgb(13, 13, 16);
-const C_SIDEBAR: COLORREF = rgb(20, 20, 25);
 const C_CARD: COLORREF = rgb(27, 27, 34);
-const C_CARD_HOV: COLORREF = rgb(36, 36, 46);
 const C_HOVER: COLORREF = rgb(31, 31, 40);
 const C_BORDER: COLORREF = rgb(38, 38, 48);
 const C_TEXT: COLORREF = rgb(245, 245, 248);
 const C_MUTED: COLORREF = rgb(150, 150, 166);
-const C_DIM: COLORREF = rgb(100, 100, 116);
 const C_ACCENT: COLORREF = rgb(255, 204, 0);
 const C_ACCENT_HOV: COLORREF = rgb(255, 216, 48);
 const C_BLACK: COLORREF = rgb(14, 14, 16);
@@ -459,6 +456,8 @@ enum Action {
     // Generic modal
     ModalCancel,
     ModalConfirm,
+    CloseContextMenu,
+    DismissError,
     NoOp,
 }
 
@@ -941,12 +940,14 @@ struct AppState {
     lyrics_source: Option<String>,
     lyrics_status: Option<String>,
     lyrics_scroll: i32,
+    lyrics_manual_until: Option<Instant>,
 
     // Layout & interaction
     loading_view: bool,
     status_msg: Option<String>,
     toast_until: Option<Instant>,
     error_msg: Option<String>,
+    error_until: Option<Instant>,
     scroll_y: i32,
     max_scroll_y: i32,
     queue_scroll_y: i32,
@@ -1165,10 +1166,12 @@ impl AppState {
             lyrics_source: None,
             lyrics_status: None,
             lyrics_scroll: 0,
+            lyrics_manual_until: None,
             loading_view: false,
             status_msg: None,
             toast_until: None,
             error_msg: None,
+            error_until: None,
             scroll_y: 0,
             max_scroll_y: 0,
             queue_scroll_y: 0,
@@ -1292,6 +1295,12 @@ impl AppState {
     fn show_toast(&mut self, msg: String) {
         self.status_msg = Some(msg);
         self.toast_until = Some(Instant::now() + Duration::from_secs(3));
+        self.invalidate();
+    }
+
+    fn show_error(&mut self, msg: String) {
+        self.error_msg = Some(msg);
+        self.error_until = Some(Instant::now() + Duration::from_secs(6));
         self.invalidate();
     }
 
@@ -1554,6 +1563,9 @@ impl AppState {
             self.active_view = view;
             self.scroll_y = 0;
             self.ctx_menu = None;
+            self.wave_vol_open = false;
+            self.error_msg = None;
+            self.error_until = None;
             self.filter_text.clear();
             self.track_sort = TrackSort::Default;
             set_edit_text(self.edit_filter, "");
@@ -2398,11 +2410,46 @@ impl AppState {
     }
 
     fn toggle_like(&mut self, track: Track) {
-        let Some(client) = self.client.clone() else { return };
-        let Some(acc) = self.account.clone() else { return };
         let was_liked = self.liked_ids.contains(&track.id);
         let new_like = !was_liked;
         let tid = track.id.clone();
+
+        // External SoundCloud / YouTube tracks cannot be liked via Yandex API -> persist in local "Избранное (SC / YT)" playlist!
+        if tid.starts_with("sc:") || tid.starts_with("yt:") {
+            let fav_id = "ext_likes".to_string();
+            if new_like {
+                self.liked_ids.insert(tid.clone());
+                if let Some(pl) = self.config.custom_playlists.iter_mut().find(|p| p.id == fav_id) {
+                    if !pl.tracks.iter().any(|t| t.id == tid) {
+                        pl.tracks.insert(0, SavedTrack::from(&track));
+                    }
+                } else {
+                    self.config.custom_playlists.insert(
+                        0,
+                        LocalPlaylist {
+                            id: fav_id,
+                            title: "Избранное (SC / YT)".into(),
+                            source: "IMPORT".into(),
+                            tracks: vec![SavedTrack::from(&track)],
+                        },
+                    );
+                }
+                let _ = self.config.save();
+                self.show_toast("Сохранено в «Избранное (SC / YT)» в Коллекции".into());
+            } else {
+                self.liked_ids.remove(&tid);
+                if let Some(pl) = self.config.custom_playlists.iter_mut().find(|p| p.id == fav_id) {
+                    pl.tracks.retain(|t| t.id != tid);
+                }
+                let _ = self.config.save();
+                self.show_toast("Убрано из «Избранное (SC / YT)»".into());
+            }
+            self.invalidate();
+            return;
+        }
+
+        let Some(client) = self.client.clone() else { return };
+        let Some(acc) = self.account.clone() else { return };
         let full_id = track.full_id();
 
         if new_like {
@@ -2755,6 +2802,7 @@ impl AppState {
         self.lyrics_track_id = None;
         self.lyrics_lines.clear();
         self.lyrics_status = None;
+        self.lyrics_manual_until = None;
 
         // Save to listening history + session restore state
         self.config.push_history(&track);
@@ -3331,7 +3379,12 @@ impl AppState {
                     self.loading_view = false;
                     trim_working_set();
                 }
-                WorkerEvent::LikesLoaded { tracks, liked_ids } => {
+                WorkerEvent::LikesLoaded { tracks, mut liked_ids } => {
+                    if let Some(pl) = self.config.custom_playlists.iter().find(|p| p.id == "ext_likes") {
+                        for t in &pl.tracks {
+                            liked_ids.insert(t.id.clone());
+                        }
+                    }
                     self.liked_tracks = tracks;
                     self.liked_ids = liked_ids;
                     self.loading_view = false;
@@ -3765,7 +3818,7 @@ impl AppState {
                 WorkerEvent::Error(e) => {
                     self.loading_view = false;
                     self.migrating_playlist = false;
-                    self.error_msg = Some(e);
+                    self.show_error(e);
                 }
             }
         }
@@ -3886,6 +3939,13 @@ impl AppState {
                 need_repaint = true;
             }
         }
+        if let Some(until) = self.error_until {
+            if Instant::now() >= until {
+                self.error_until = None;
+                self.error_msg = None;
+                need_repaint = true;
+            }
+        }
         if snap.track_finished_seq != self.last_finished_seq {
             self.last_finished_seq = snap.track_finished_seq;
             self.play_next(true);
@@ -3894,6 +3954,7 @@ impl AppState {
         if let Some(ref err) = snap.error {
             if self.error_msg.as_deref() != Some(err.as_str()) {
                 self.error_msg = Some(err.clone());
+                self.error_until = Some(Instant::now() + Duration::from_secs(6));
                 need_repaint = true;
             }
         }
@@ -3920,6 +3981,11 @@ impl AppState {
         self.hits.clear();
         self.lyric_row_hits.clear();
         self.queue_row_rects.clear();
+        self.seek_bar_rect = RECT::default();
+        self.vol_bar_rect = RECT::default();
+        self.wave_vol_btn_rect = RECT::default();
+        self.wave_vol_popover_rect = RECT::default();
+        self.wave_vol_track_rect = RECT::default();
 
         unsafe {
             if self.bb_dc.is_null() {
@@ -4489,25 +4555,33 @@ impl AppState {
             _ => self.paint_detail_view(hdc, x0, x1, y_end, imgs_to_fetch),
         }
 
-        // Floating toast / error banner at bottom of main area
+        // Floating toast / error banner at bottom of main area (click error to dismiss immediately)
         if let Some(ref err) = self.error_msg {
             let b = RECT::new(x0 + 28, y_end - 44, x1 - 28, y_end - 12);
-            draw_round_rect(hdc, b, 10, rgb(64, 20, 26), Some(pal.red));
+            draw_round_rect(
+                hdc,
+                b,
+                10,
+                if pal.is_light { rgb(255, 232, 236) } else { rgb(64, 20, 26) },
+                Some(pal.red),
+            );
             draw_text(
                 hdc,
                 err,
-                RECT::new(b.left + 14, b.top, b.right - 14, b.bottom),
+                RECT::new(b.left + 14, b.top, b.right - 32, b.bottom),
                 self.gdi.font_small,
-                rgb(255, 192, 198),
+                if pal.is_light { rgb(176, 26, 46) } else { rgb(255, 192, 198) },
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
+            self.icons.draw(hdc, IconKind::Close, b.right - 18, (b.top + b.bottom) / 2, 10, pal.red);
+            self.hits.push(HitZone { rect: b, action: Action::DismissError, hand: true });
         } else if let Some(ref msg) = self.status_msg {
             let b = RECT::new(x0 + 28, y_end - 42, x1 - 28, y_end - 12);
             draw_round_rect(
                 hdc,
                 b,
                 10,
-                rgb(28, 28, 34),
+                if pal.is_light { pal.card } else { rgb(28, 28, 34) },
                 Some(pal.border),
             );
             draw_text(
@@ -4515,7 +4589,7 @@ impl AppState {
                 msg,
                 RECT::new(b.left + 14, b.top, b.right - 14, b.bottom),
                 self.gdi.font_small,
-                pal.accent,
+                if pal.is_light { rgb(170, 118, 0) } else { pal.accent },
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
         }
@@ -4572,9 +4646,14 @@ impl AppState {
         let pal = self.pal();
         let total_w = (x1 - x0).max(520);
 
-        // --- LEFT VERTICAL QUICK-LAUNCH WHEEL (1:1 large 92px covers + gentle curved arc + "Моя волна" return button!) ---
-        let wheel_w = (total_w * 28 / 100).clamp(320, 420);
-        let wl = x0 + 30;
+        // --- LEFT VERTICAL QUICK-LAUNCH WHEEL (adapts cleanly when right Lyrics/Queue drawer is open!) ---
+        let compact_wheel = self.right_drawer != RightDrawer::None && total_w < 960;
+        let wheel_w = if compact_wheel {
+            222
+        } else {
+            (total_w * 28 / 100).clamp(300, 420)
+        };
+        let wl = x0 + if compact_wheel { 14 } else { 30 };
         let wr = x0 + wheel_w;
 
         struct WheelItem {
@@ -4684,7 +4763,7 @@ impl AppState {
         let mut seen_keys: HashSet<String> = HashSet::new();
         wheel.retain(|it| seen_keys.insert(it.key.clone()));
 
-        let item_h = 122;
+        let item_h = if compact_wheel { 96 } else { 122 };
         let wheel_total_h = (wheel.len() as i32) * item_h + 72;
         self.max_scroll_y = (wheel_total_h - y_end).max(0);
         self.scroll_y = self.scroll_y.clamp(0, self.max_scroll_y);
@@ -4695,22 +4774,25 @@ impl AppState {
             .unwrap_or(self.active_station.as_str());
         let mut wy = 24 - self.scroll_y;
         let mid_y_f = (y_end as f32) * 0.5;
+        let wheel_sel_bg = if pal.is_light { pal.card } else { rgb(22, 22, 26) };
+        let wheel_hov_bg = if pal.is_light { pal.hover } else { rgb(14, 14, 18) };
+        let wheel_sel_txt = if pal.is_light { rgb(172, 118, 0) } else { pal.accent };
         for item in &wheel {
             if wy + item_h >= -24 && wy <= y_end + 24 {
                 // Gentle official 2026 wheel arc curve (center items sit slightly left, edges gently curve right)
                 let item_cy = (wy + item_h / 2) as f32;
                 let dy_norm = ((item_cy - mid_y_f) / mid_y_f.max(200.0)).clamp(-1.0, 1.0);
-                let arc_dx = (dy_norm * dy_norm * 34.0) as i32;
+                let arc_dx = (dy_norm * dy_norm * if compact_wheel { 14.0 } else { 34.0 }) as i32;
 
                 let row_r = RECT::new(wl + arc_dx, wy, wr + arc_dx / 2, wy + item_h - 10);
                 let hov = row_r.contains(self.mouse_x, self.mouse_y);
                 let is_sel = cur_active_key == item.key.as_str();
                 if is_sel {
-                    draw_round_rect(hdc, row_r, 18, rgb(22, 22, 26), Some(pal.accent));
+                    draw_round_rect(hdc, row_r, 18, wheel_sel_bg, Some(pal.accent));
                 } else if hov {
-                    draw_round_rect(hdc, row_r, 18, rgb(14, 14, 18), None);
+                    draw_round_rect(hdc, row_r, 18, wheel_hov_bg, None);
                 }
-                let art_sz = 92;
+                let art_sz = if compact_wheel { 68 } else { 92 };
                 let cov_r = RECT::new(
                     row_r.left + 10,
                     row_r.top + 10,
@@ -4792,17 +4874,17 @@ impl AppState {
                 draw_text(
                     hdc,
                     &item.kind,
-                    RECT::new(cov_r.right + 16, row_r.top + 20, row_r.right - 10, row_r.top + 40),
-                    self.gdi.font_regular,
-                    if is_sel || hov { pal.accent } else { pal.muted },
+                    RECT::new(cov_r.right + 12, row_r.top + if compact_wheel { 14 } else { 20 }, row_r.right - 8, row_r.top + if compact_wheel { 32 } else { 40 }),
+                    if compact_wheel { self.gdi.font_small } else { self.gdi.font_regular },
+                    if is_sel || hov { wheel_sel_txt } else { pal.muted },
                     DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
                 );
                 draw_text(
                     hdc,
                     &item.title,
-                    RECT::new(cov_r.right + 16, row_r.top + 42, row_r.right - 10, row_r.bottom - 10),
-                    self.gdi.font_h2,
-                    if is_sel || hov { pal.accent } else { pal.text },
+                    RECT::new(cov_r.right + 12, row_r.top + if compact_wheel { 34 } else { 42 }, row_r.right - 8, row_r.bottom - 8),
+                    if compact_wheel { self.gdi.font_bold } else { self.gdi.font_h2 },
+                    if is_sel || hov { wheel_sel_txt } else { pal.text },
                     DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS,
                 );
                 self.hits.push(HitZone {
@@ -4946,20 +5028,27 @@ impl AppState {
         );
 
         // 4. Official-Scale Inline Pill Row: [🔊] [💔] [ Giant Progress-Filled Capsule ] [♡] [•••]
-        let btn_rad = if wide_stage { 30 } else { 25 };
-        let btn_gap = btn_rad * 2 + 12;
+        let btn_rad = if wide_stage { 30 } else if stage_w < 540 { 20 } else { 25 };
+        let btn_pad = if stage_w < 540 { 7 } else { 12 };
+        let btn_gap = btn_rad * 2 + btn_pad;
         let row_y = cov_r.bottom + (26.0 * scale.min(1.25)) as i32;
-        let pill_w = ((stage_w * 50 / 100).min(stage_w - btn_gap * 4 - 36)).clamp(250, 540);
-        let pill_h = if wide_stage { 62 } else { 52 };
+        let max_pill_fit = (stage_w - btn_gap * 4 - 24).max(160);
+        let pill_w = (stage_w * 50 / 100).min(max_pill_fit).clamp(160, 540);
+        let pill_h = if wide_stage { 62 } else if stage_w < 540 { 44 } else { 52 };
         let pill_r = RECT::new(stage_cx - pill_w / 2, row_y, stage_cx + pill_w / 2, row_y + pill_h);
         self.seek_bar_rect = pill_r;
 
-        draw_round_rect(hdc, pill_r, pill_h / 2, rgb(28, 28, 30), None);
+        let wave_pill_bg = if pal.is_light { pal.card } else { rgb(28, 28, 30) };
+        let wave_pill_played = if pal.is_light { rgb(228, 228, 236) } else { rgb(58, 58, 62) };
+        let wave_pill_border = if pal.is_light { Some(pal.border) } else { None };
+        let wave_fg = if pal.is_light { pal.text } else { C_TEXT };
+
+        draw_round_rect(hdc, pill_r, pill_h / 2, wave_pill_bg, wave_pill_border);
         let played_w = (pill_r.width() as f32 * prog) as i32;
         if played_w > 6 {
             let saved_p = unsafe { SaveDC(hdc) };
             unsafe { IntersectClipRect(hdc, pill_r.left, pill_r.top, pill_r.left + played_w, pill_r.bottom) };
-            draw_round_rect(hdc, pill_r, pill_h / 2, rgb(58, 58, 62), None);
+            draw_round_rect(hdc, pill_r, pill_h / 2, wave_pill_played, None);
             unsafe { RestoreDC(hdc, saved_p) };
         }
 
@@ -4970,26 +5059,29 @@ impl AppState {
         draw_text(
             hdc,
             &pill_label,
-            RECT::new(pill_r.left + 22, pill_r.top, pill_r.right - 22, pill_r.bottom),
-            if wide_stage { self.gdi.font_pill_lg } else { self.gdi.font_nav_bold },
-            C_TEXT,
+            RECT::new(pill_r.left + 16, pill_r.top, pill_r.right - 16, pill_r.bottom),
+            if wide_stage { self.gdi.font_pill_lg } else if stage_w < 540 { self.gdi.font_bold } else { self.gdi.font_nav_bold },
+            wave_fg,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
 
         let btn_cy = row_y + pill_h / 2;
-        let ic_sz = if wide_stage { 24 } else { 20 };
+        let ic_sz = if wide_stage { 24 } else if stage_w < 540 { 17 } else { 20 };
         let draw_circle_btn = |hdc: HDC, cx: i32, cy: i32, active: bool, hov: bool| {
-            draw_aa_circle(
-                hdc,
-                cx,
-                cy,
-                btn_rad,
-                if active { rgb(52, 52, 58) } else if hov { rgb(48, 48, 52) } else { rgb(28, 28, 30) },
-            );
+            let col = if pal.is_light {
+                if active { pal.active_row } else if hov { pal.card_hov } else { pal.card }
+            } else if active {
+                rgb(52, 52, 58)
+            } else if hov {
+                rgb(48, 48, 52)
+            } else {
+                rgb(28, 28, 30)
+            };
+            draw_aa_circle(hdc, cx, cy, btn_rad, col);
         };
 
         // Left of pill: Dislike + Volume (click opens top Volume Slider Popover, RMB opens Audio Device Picker!)
-        let dis_cx = pill_r.left - btn_rad - 12;
+        let dis_cx = pill_r.left - btn_rad - btn_pad;
         let dis_r = RECT::new(dis_cx - btn_rad, btn_cy - btn_rad, dis_cx + btn_rad, btn_cy + btn_rad);
         draw_circle_btn(hdc, dis_cx, btn_cy, false, dis_r.contains(self.mouse_x, self.mouse_y));
         self.icons.draw(
@@ -5018,12 +5110,12 @@ impl AppState {
             vol_cx,
             btn_cy,
             ic_sz,
-            if self.wave_vol_open { pal.accent } else { C_TEXT },
+            if self.wave_vol_open { if pal.is_light { rgb(172, 118, 0) } else { pal.accent } } else { wave_fg },
         );
         self.hits.push(HitZone { rect: vol_r_btn, action: Action::ToggleWaveVolPopover, hand: true });
 
         // Right of pill: Like + More (...)
-        let lk_cx = pill_r.right + btn_rad + 12;
+        let lk_cx = pill_r.right + btn_rad + btn_pad;
         let lk_r = RECT::new(lk_cx - btn_rad, btn_cy - btn_rad, lk_cx + btn_rad, btn_cy + btn_rad);
         let liked = display_track
             .as_ref()
@@ -5036,14 +5128,14 @@ impl AppState {
             lk_cx,
             btn_cy,
             ic_sz,
-            if liked { pal.accent } else { C_TEXT },
+            if liked { pal.accent } else { wave_fg },
         );
         self.hits.push(HitZone { rect: lk_r, action: Action::PlayerToggleLike, hand: true });
 
         let more_cx = lk_cx + btn_gap;
         let more_r = RECT::new(more_cx - btn_rad, btn_cy - btn_rad, more_cx + btn_rad, btn_cy + btn_rad);
         draw_circle_btn(hdc, more_cx, btn_cy, false, more_r.contains(self.mouse_x, self.mouse_y));
-        self.icons.draw(hdc, IconKind::MoreDots, more_cx, btn_cy, ic_sz, C_TEXT);
+        self.icons.draw(hdc, IconKind::MoreDots, more_cx, btn_cy, ic_sz, wave_fg);
         if let Some(tr) = display_track.clone() {
             self.hits.push(HitZone {
                 rect: more_r,
@@ -5158,8 +5250,16 @@ impl AppState {
                 hdc,
                 r,
                 pill_h_act / 2,
-                if active { pal.accent } else if hov { rgb(44, 44, 48) } else { rgb(24, 24, 26) },
-                Some(if active { pal.accent } else { rgb(42, 42, 46) }),
+                if active {
+                    pal.accent
+                } else if pal.is_light {
+                    if hov { pal.card_hov } else { pal.card }
+                } else if hov {
+                    rgb(44, 44, 48)
+                } else {
+                    rgb(24, 24, 26)
+                },
+                Some(if active { pal.accent } else if pal.is_light { pal.border } else { rgb(42, 42, 46) }),
             );
             self.icons.draw(
                 hdc,
@@ -5167,14 +5267,14 @@ impl AppState {
                 r.left + if compact_pills { 15 } else { 19 },
                 r.top + pill_h_act / 2,
                 if wide_stage { 17 } else if compact_pills { 13 } else { 15 },
-                if active { pal.black } else if ik == IconKind::Sparkles { pal.accent } else { C_TEXT },
+                if active { pal.black } else if ik == IconKind::Sparkles { if pal.is_light { rgb(172, 118, 0) } else { pal.accent } } else { wave_fg },
             );
             draw_text(
                 hdc,
                 lbl,
                 RECT::new(r.left + if compact_pills { 27 } else { 34 }, r.top, r.right - 6, r.bottom),
                 if wide_stage { self.gdi.font_nav } else if compact_pills { self.gdi.font_small } else { self.gdi.font_regular },
-                if active { pal.black } else { C_TEXT },
+                if active { pal.black } else { wave_fg },
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE,
             );
             self.hits.push(HitZone { rect: r, action: act, hand: true });
@@ -5980,16 +6080,17 @@ impl AppState {
                     let r = RECT::new(lx, cy, lx + card_w, cy + card_h);
                     if r.bottom >= 0 && r.top <= y_end {
                         let hov = r.contains(self.mouse_x, self.mouse_y);
-                        draw_round_rect(hdc, r, 12, if hov { C_CARD_HOV } else { C_CARD }, Some(C_BORDER));
+                        let acc_txt = if pal.is_light { rgb(172, 118, 0) } else { pal.accent };
+                        draw_round_rect(hdc, r, 12, if hov { pal.card_hov } else { pal.card }, Some(pal.border));
                         let cov = RECT::new(r.left + 8, r.top + 8, r.right - 8, r.top + 8 + (card_w - 16));
-                        draw_round_rect(hdc, cov, 10, rgb(22, 22, 28), Some(C_BORDER));
-                        self.icons.draw(hdc, IconKind::Plus, cov.left + cov.width() / 2, cov.top + cov.height() / 2, 34, C_ACCENT);
+                        draw_round_rect(hdc, cov, 10, if pal.is_light { pal.hover } else { rgb(22, 22, 28) }, Some(pal.border));
+                        self.icons.draw(hdc, IconKind::Plus, cov.left + cov.width() / 2, cov.top + cov.height() / 2, 34, acc_txt);
                         draw_text(
                             hdc,
                             "Новый плейлист",
                             RECT::new(r.left + 10, cov.bottom + 8, r.right - 10, cov.bottom + 28),
                             self.gdi.font_bold,
-                            C_ACCENT,
+                            acc_txt,
                             DT_LEFT | DT_SINGLELINE,
                         );
                         draw_text(
@@ -5997,7 +6098,7 @@ impl AppState {
                             "Создать подборку",
                             RECT::new(r.left + 10, cov.bottom + 28, r.right - 10, r.bottom - 6),
                             self.gdi.font_small,
-                            C_MUTED,
+                            pal.muted,
                             DT_LEFT | DT_SINGLELINE,
                         );
                         self.hits.push(HitZone { rect: r, action: Action::OpenCreatePlaylistModal, hand: true });
@@ -6014,9 +6115,9 @@ impl AppState {
                     let r = RECT::new(cx, ry, cx + card_w, ry + card_h);
                     if r.bottom >= 0 && r.top <= y_end {
                         let hov = r.contains(self.mouse_x, self.mouse_y);
-                        draw_round_rect(hdc, r, 12, if hov { C_CARD_HOV } else { C_CARD }, Some(C_BORDER));
+                        draw_round_rect(hdc, r, 12, if hov { pal.card_hov } else { pal.card }, Some(pal.border));
                         let cov = RECT::new(r.left + 8, r.top + 8, r.right - 8, r.top + 8 + (card_w - 16));
-                        draw_round_rect(hdc, cov, 10, rgb(22, 26, 30), Some(C_BORDER));
+                        draw_round_rect(hdc, cov, 10, if pal.is_light { pal.hover } else { rgb(22, 26, 30) }, Some(pal.border));
                         self.icons.draw(hdc, IconKind::Folder, cov.left + cov.width() / 2, cov.top + cov.height() / 2, 34, pal.green);
                         draw_text(
                             hdc,
@@ -6031,7 +6132,7 @@ impl AppState {
                             ".m3u8 / .json / .txt",
                             RECT::new(r.left + 10, cov.bottom + 28, r.right - 10, r.bottom - 6),
                             self.gdi.font_small,
-                            C_MUTED,
+                            pal.muted,
                             DT_LEFT | DT_SINGLELINE,
                         );
                         self.hits.push(HitZone { rect: r, action: Action::ImportPlaylistFile, hand: true });
@@ -6365,13 +6466,13 @@ impl AppState {
                 }
                 let r = RECT::new(sx, cy, sx + sw, cy + 28);
                 let hov = r.contains(self.mouse_x, self.mouse_y);
-                draw_round_rect(hdc, r, 14, if hov { C_CARD_HOV } else { C_CARD }, Some(C_BORDER));
+                draw_round_rect(hdc, r, 14, if hov { pal.card_hov } else { pal.card }, Some(pal.border));
                 draw_text(
                     hdc,
                     sug,
                     RECT::new(r.left + 12, r.top, r.right - 12, r.bottom),
                     self.gdi.font_small,
-                    C_TEXT,
+                    pal.text,
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                 );
                 self.hits.push(HitZone {
@@ -6398,7 +6499,7 @@ impl AppState {
                     "Ищем по выбранным сервисам...",
                     RECT::new(lx, cy + 30, rx, cy + 60),
                     self.gdi.font_regular,
-                    C_MUTED,
+                    pal.muted,
                     DT_CENTER | DT_SINGLELINE,
                 );
             } else {
@@ -6410,7 +6511,7 @@ impl AppState {
                         "Недавние запросы",
                         RECT::new(lx, cy, rx, cy + 26),
                         self.gdi.font_h2,
-                        C_TEXT,
+                        pal.text,
                         DT_LEFT | DT_SINGLELINE,
                     );
                     cy += 34;
@@ -6423,14 +6524,14 @@ impl AppState {
                         }
                         let r = RECT::new(sx, cy, sx + sw, cy + 32);
                         let hov = r.contains(self.mouse_x, self.mouse_y);
-                        draw_round_rect(hdc, r, 16, if hov { C_CARD_HOV } else { C_CARD }, Some(C_BORDER));
-                        self.icons.draw(hdc, IconKind::History, r.left + 16, r.top + 16, 13, C_MUTED);
+                        draw_round_rect(hdc, r, 16, if hov { pal.card_hov } else { pal.card }, Some(pal.border));
+                        self.icons.draw(hdc, IconKind::History, r.left + 16, r.top + 16, 13, pal.muted);
                         draw_text(
                             hdc,
                             q,
                             RECT::new(r.left + 30, r.top, r.right - 12, r.bottom),
                             self.gdi.font_small,
-                            C_TEXT,
+                            pal.text,
                             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                         );
                         self.hits.push(HitZone {
@@ -7419,22 +7520,22 @@ impl AppState {
             if let Some(&(bmp, _)) = self.img_cache.get(&key) {
                 alpha_blit(hdc, cov_r.left, cov_r.top, 126, 126, bmp, 120, 120, 255);
             } else {
-                draw_round_rect(hdc, cov_r, if is_circle { 63 } else { 14 }, C_CARD, Some(C_BORDER));
+                draw_round_rect(hdc, cov_r, if is_circle { 63 } else { 14 }, pal.card, Some(pal.border));
                 self.icons.draw(
                     hdc,
                     if is_circle { IconKind::Artist } else { IconKind::Album },
                     cov_r.left + 63,
                     cov_r.top + 63,
                     40,
-                    C_MUTED,
+                    pal.muted,
                 );
                 if !self.img_inflight.contains(&key) {
                     imgs_to_fetch.push((url, 120, is_circle));
                 }
             }
         } else {
-            draw_round_rect(hdc, cov_r, 14, C_CARD, Some(C_BORDER));
-            self.icons.draw(hdc, IconKind::Playlist, cov_r.left + 63, cov_r.top + 63, 40, C_MUTED);
+            draw_round_rect(hdc, cov_r, 14, pal.card, Some(pal.border));
+            self.icons.draw(hdc, IconKind::Playlist, cov_r.left + 63, cov_r.top + 63, 40, pal.muted);
         }
 
         // Back / Forward arrows + Type label
@@ -8520,9 +8621,17 @@ impl AppState {
 
         let view_h = (bottom - top).max(1);
         let max_sc = (total_h - view_h).max(0);
+        let manual_active = self
+            .lyrics_manual_until
+            .map(|u| Instant::now() < u)
+            .unwrap_or(false);
         if let Some(ai) = active_idx {
-            let target = row_ys[ai] + row_hs[ai] / 2 - view_h / 3;
-            self.lyrics_scroll = target.clamp(0, max_sc);
+            if !manual_active {
+                let target = row_ys[ai] + row_hs[ai] / 2 - view_h / 3;
+                self.lyrics_scroll = target.clamp(0, max_sc);
+            } else {
+                self.lyrics_scroll = self.lyrics_scroll.clamp(0, max_sc);
+            }
         } else {
             self.lyrics_scroll = self.lyrics_scroll.clamp(0, max_sc);
         }
@@ -9298,7 +9407,7 @@ impl AppState {
     fn paint_eq_modal(&mut self, hdc: HDC, w: i32, h: i32) {
         let pal = self.pal();
         let mw = 560.min(w - 40);
-        let mh = 516.min(h - 32);
+        let mh = 534.min(h - 28);
         let mx = (w - mw) / 2;
         let my = (h - mh) / 2;
         let card = RECT::new(mx, my, mx + mw, my + mh);
@@ -9577,7 +9686,7 @@ impl AppState {
     fn paint_app_settings_modal(&mut self, hdc: HDC, w: i32, h: i32) {
         let pal = self.pal();
         let mw = 560.min(w - 36);
-        let mh = 688.min(h - 20);
+        let mh = 708.min(h - 14);
         let mx = (w - mw) / 2;
         let my = (h - mh) / 2;
         let card = RECT::new(mx, my, mx + mw, my + mh);
@@ -9637,7 +9746,7 @@ impl AppState {
         cy += 46;
 
         // 2. Audio Output Device Picker Card
-        let dev_r = RECT::new(lx, cy, rx, cy + 44);
+        let dev_r = RECT::new(lx, cy, rx, cy + 46);
         let dev_hov = dev_r.contains(self.mouse_x, self.mouse_y);
         draw_round_rect(hdc, dev_r, 12, if dev_hov { pal.card_hov } else { pal.card }, Some(pal.border));
         let dev_name = self
@@ -9645,9 +9754,10 @@ impl AppState {
             .audio_device
             .as_deref()
             .unwrap_or("Системное устройство по умолчанию");
-        draw_text(hdc, "Устройство вывода аудио", RECT::new(dev_r.left + 14, dev_r.top + 5, dev_r.right - 104, dev_r.top + 22), self.gdi.font_bold, pal.text, DT_LEFT | DT_SINGLELINE);
-        draw_text(hdc, dev_name, RECT::new(dev_r.left + 14, dev_r.top + 22, dev_r.right - 104, dev_r.bottom - 4), self.gdi.font_small, pal.accent, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
-        let ch_r = RECT::new(dev_r.right - 96, dev_r.top + 10, dev_r.right - 12, dev_r.bottom - 10);
+        let acc_readable = if pal.is_light { rgb(170, 118, 0) } else { pal.accent };
+        draw_text(hdc, "Устройство вывода аудио", RECT::new(dev_r.left + 14, dev_r.top + 3, dev_r.right - 104, dev_r.top + 23), self.gdi.font_bold, pal.text, DT_LEFT | DT_SINGLELINE);
+        draw_text(hdc, dev_name, RECT::new(dev_r.left + 14, dev_r.top + 23, dev_r.right - 104, dev_r.bottom - 3), self.gdi.font_small, acc_readable, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        let ch_r = RECT::new(dev_r.right - 96, dev_r.top + 11, dev_r.right - 12, dev_r.bottom - 11);
         draw_round_rect(hdc, ch_r, 8, pal.hover, Some(pal.border));
         draw_text(hdc, "Выбрать ▾", ch_r, self.gdi.font_tiny, pal.text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         self.hits.push(HitZone {
@@ -9655,7 +9765,7 @@ impl AppState {
             action: Action::OpenAudioDevicePicker(dev_r.left + 16, dev_r.bottom + 4),
             hand: true,
         });
-        cy += 50;
+        cy += 52;
 
         // 3. Toggle rows (FLAC, R128 Loudness, Crossfade + duration, Discord RPC, 18+ Censor, Tray)
         let cf_sub = if self.config.crossfade_enabled {
@@ -9722,18 +9832,18 @@ impl AppState {
             ),
         ];
         for (title, sub, on, act, is_cf) in rows {
-            let r = RECT::new(lx, cy, rx, cy + 41);
+            let r = RECT::new(lx, cy, rx, cy + 43);
             let hov = r.contains(self.mouse_x, self.mouse_y);
             draw_round_rect(hdc, r, 11, if hov { pal.card_hov } else { pal.card }, Some(pal.border));
             let text_right = if is_cf { r.right - 122 } else { r.right - 74 };
-            draw_text(hdc, title, RECT::new(r.left + 14, r.top + 3, text_right, r.top + 20), self.gdi.font_bold, pal.text, DT_LEFT | DT_SINGLELINE);
-            draw_text(hdc, &sub, RECT::new(r.left + 14, r.top + 20, text_right, r.bottom - 3), self.gdi.font_small, pal.muted, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
-            let sw = RECT::new(r.right - 56, r.top + 9, r.right - 14, r.top + 32);
+            draw_text(hdc, title, RECT::new(r.left + 14, r.top + 2, text_right, r.top + 22), self.gdi.font_bold, pal.text, DT_LEFT | DT_SINGLELINE);
+            draw_text(hdc, &sub, RECT::new(r.left + 14, r.top + 22, text_right, r.bottom - 2), self.gdi.font_small, pal.muted, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+            let sw = RECT::new(r.right - 56, r.top + 10, r.right - 14, r.top + 33);
             draw_round_rect(hdc, sw, 11, if on { pal.accent } else { pal.border }, None);
             draw_aa_circle(hdc, if on { sw.right - 12 } else { sw.left + 12 }, sw.top + 11, 8, if on { pal.black } else { pal.text });
             self.hits.push(HitZone { rect: r, action: act, hand: true });
             if is_cf {
-                let dur_r = RECT::new(sw.left - 52, r.top + 9, sw.left - 10, r.top + 32);
+                let dur_r = RECT::new(sw.left - 52, r.top + 10, sw.left - 10, r.top + 33);
                 let dhov = dur_r.contains(self.mouse_x, self.mouse_y);
                 draw_round_rect(
                     hdc,
@@ -9747,12 +9857,12 @@ impl AppState {
                     &format!("{}с", self.config.crossfade_secs),
                     dur_r,
                     self.gdi.font_tiny,
-                    if on { pal.accent } else { pal.muted },
+                    if on { acc_readable } else { pal.muted },
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                 );
                 self.hits.push(HitZone { rect: dur_r, action: Action::CycleCrossfadeSecs, hand: true });
             }
-            cy += 46;
+            cy += 48;
         }
 
         // Offline Cache + Uncensored Overrides info card
@@ -9848,26 +9958,27 @@ impl AppState {
     }
 
     fn paint_wave_settings_modal(&mut self, hdc: HDC, w: i32, h: i32) {
+        let pal = self.pal();
         let mw = 580.min(w - 36);
         let mh = 472.min(h - 32);
         let mx = (w - mw) / 2;
         let my = (h - mh) / 2;
         let card = RECT::new(mx, my, mx + mw, my + mh);
-        draw_round_rect(hdc, card, 18, C_SIDEBAR, Some(C_BORDER));
+        draw_round_rect(hdc, card, 18, pal.sidebar, Some(pal.border));
 
         // Swallow clicks on card body
-        self.hits.push(HitZone { rect: card, action: Action::FocusFilter, hand: false });
+        self.hits.push(HitZone { rect: card, action: Action::NoOp, hand: false });
 
         draw_text(
             hdc,
             "Настроить Мою волну",
             RECT::new(mx + 26, my + 20, mx + mw - 60, my + 50),
             self.gdi.font_h1,
-            C_TEXT,
+            pal.text,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );
         let cls_r = RECT::new(mx + mw - 46, my + 20, mx + mw - 18, my + 48);
-        self.icons.draw(hdc, IconKind::Close, cls_r.left + 14, cls_r.top + 14, 13, C_MUTED);
+        self.icons.draw(hdc, IconKind::Close, cls_r.left + 14, cls_r.top + 14, 13, pal.muted);
         self.hits.push(HitZone { rect: cls_r, action: Action::ModalCancel, hand: true });
 
         let mut cy = my + 62;
@@ -9875,7 +9986,7 @@ impl AppState {
         let rx = mx + mw - 26;
 
         // 1. Stations / Genres / Activity
-        draw_text(hdc, "ПО ЗАНЯТИЮ И ЖАНРУ", RECT::new(lx, cy, rx, cy + 18), self.gdi.font_tiny, C_DIM, DT_LEFT | DT_SINGLELINE);
+        draw_text(hdc, "ПО ЗАНЯТИЮ И ЖАНРУ", RECT::new(lx, cy, rx, cy + 18), self.gdi.font_tiny, pal.dim, DT_LEFT | DT_SINGLELINE);
         cy += 24;
         let mut px = lx;
         for &(sid, label) in WAVE_STATIONS {
@@ -9887,15 +9998,15 @@ impl AppState {
             let r = RECT::new(px, cy, px + pw, cy + 30);
             let act = self.active_station == sid;
             let hov = r.contains(self.mouse_x, self.mouse_y);
-            draw_round_rect(hdc, r, 15, if act { C_ACCENT } else if hov { C_CARD_HOV } else { C_CARD }, None);
-            draw_text(hdc, label, r, self.gdi.font_small, if act { C_BLACK } else { C_TEXT }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            draw_round_rect(hdc, r, 15, if act { pal.accent } else if hov { pal.card_hov } else { pal.card }, if !act && pal.is_light { Some(pal.border) } else { None });
+            draw_text(hdc, label, r, self.gdi.font_small, if act { pal.black } else { pal.text }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             self.hits.push(HitZone { rect: r, action: Action::SelectStation(sid), hand: true });
             px += pw + 8;
         }
         cy += 46;
 
         // 2. Character (Diversity)
-        draw_text(hdc, "ПО ХАРАКТЕРУ", RECT::new(lx, cy, rx, cy + 18), self.gdi.font_tiny, C_DIM, DT_LEFT | DT_SINGLELINE);
+        draw_text(hdc, "ПО ХАРАКТЕРУ", RECT::new(lx, cy, rx, cy + 18), self.gdi.font_tiny, pal.dim, DT_LEFT | DT_SINGLELINE);
         cy += 24;
         px = lx;
         for (val, label) in [
@@ -9908,15 +10019,15 @@ impl AppState {
             let r = RECT::new(px, cy, px + pw, cy + 30);
             let act = self.wave_draft.diversity == val;
             let hov = r.contains(self.mouse_x, self.mouse_y);
-            draw_round_rect(hdc, r, 15, if act { C_ACCENT } else if hov { C_CARD_HOV } else { C_CARD }, None);
-            draw_text(hdc, label, r, self.gdi.font_small, if act { C_BLACK } else { C_TEXT }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            draw_round_rect(hdc, r, 15, if act { pal.accent } else if hov { pal.card_hov } else { pal.card }, if !act && pal.is_light { Some(pal.border) } else { None });
+            draw_text(hdc, label, r, self.gdi.font_small, if act { pal.black } else { pal.text }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             self.hits.push(HitZone { rect: r, action: Action::SetWaveDiv(val), hand: true });
             px += pw + 8;
         }
         cy += 46;
 
         // 3. Mood
-        draw_text(hdc, "ПОД НАСТРОЕНИЕ", RECT::new(lx, cy, rx, cy + 18), self.gdi.font_tiny, C_DIM, DT_LEFT | DT_SINGLELINE);
+        draw_text(hdc, "ПОД НАСТРОЕНИЕ", RECT::new(lx, cy, rx, cy + 18), self.gdi.font_tiny, pal.dim, DT_LEFT | DT_SINGLELINE);
         cy += 24;
         px = lx;
         for (val, label) in [
@@ -9930,15 +10041,15 @@ impl AppState {
             let r = RECT::new(px, cy, px + pw, cy + 30);
             let act = self.wave_draft.mood_energy == val;
             let hov = r.contains(self.mouse_x, self.mouse_y);
-            draw_round_rect(hdc, r, 15, if act { C_ACCENT } else if hov { C_CARD_HOV } else { C_CARD }, None);
-            draw_text(hdc, label, r, self.gdi.font_small, if act { C_BLACK } else { C_TEXT }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            draw_round_rect(hdc, r, 15, if act { pal.accent } else if hov { pal.card_hov } else { pal.card }, if !act && pal.is_light { Some(pal.border) } else { None });
+            draw_text(hdc, label, r, self.gdi.font_small, if act { pal.black } else { pal.text }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             self.hits.push(HitZone { rect: r, action: Action::SetWaveMood(val), hand: true });
             px += pw + 8;
         }
         cy += 46;
 
         // 4. Language
-        draw_text(hdc, "ПО ЯЗЫКУ", RECT::new(lx, cy, rx, cy + 18), self.gdi.font_tiny, C_DIM, DT_LEFT | DT_SINGLELINE);
+        draw_text(hdc, "ПО ЯЗЫКУ", RECT::new(lx, cy, rx, cy + 18), self.gdi.font_tiny, pal.dim, DT_LEFT | DT_SINGLELINE);
         cy += 24;
         px = lx;
         for (val, label) in [
@@ -9951,8 +10062,8 @@ impl AppState {
             let r = RECT::new(px, cy, px + pw, cy + 30);
             let act = self.wave_draft.language == val;
             let hov = r.contains(self.mouse_x, self.mouse_y);
-            draw_round_rect(hdc, r, 15, if act { C_ACCENT } else if hov { C_CARD_HOV } else { C_CARD }, None);
-            draw_text(hdc, label, r, self.gdi.font_small, if act { C_BLACK } else { C_TEXT }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            draw_round_rect(hdc, r, 15, if act { pal.accent } else if hov { pal.card_hov } else { pal.card }, if !act && pal.is_light { Some(pal.border) } else { None });
+            draw_text(hdc, label, r, self.gdi.font_small, if act { pal.black } else { pal.text }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             self.hits.push(HitZone { rect: r, action: Action::SetWaveLang(val), hand: true });
             px += pw + 8;
         }
@@ -9964,18 +10075,18 @@ impl AppState {
             hdc,
             reset_r,
             10,
-            if reset_r.contains(self.mouse_x, self.mouse_y) { C_CARD_HOV } else { C_CARD },
-            Some(C_BORDER),
+            if reset_r.contains(self.mouse_x, self.mouse_y) { pal.card_hov } else { pal.card },
+            Some(pal.border),
         );
-        draw_text(hdc, "Сбросить", reset_r, self.gdi.font_bold, C_MUTED, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        draw_text(hdc, "Сбросить", reset_r, self.gdi.font_bold, pal.muted, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         draw_round_rect(
             hdc,
             apply_r,
             10,
-            if apply_r.contains(self.mouse_x, self.mouse_y) { C_ACCENT_HOV } else { C_ACCENT },
+            if apply_r.contains(self.mouse_x, self.mouse_y) { pal.accent_hov } else { pal.accent },
             None,
         );
-        draw_text(hdc, "Применить", apply_r, self.gdi.font_bold, C_BLACK, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        draw_text(hdc, "Применить", apply_r, self.gdi.font_bold, pal.black, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         self.hits.push(HitZone { rect: reset_r, action: Action::ResetWaveSettings, hand: true });
         self.hits.push(HitZone { rect: apply_r, action: Action::ApplyWaveSettings, hand: true });
     }
@@ -10033,6 +10144,7 @@ impl AppState {
                 track,
                 playlist_ctx,
             } => {
+                let is_ext = track.id.starts_with("sc:") || track.id.starts_with("yt:");
                 items.push((None, "ОЧЕРЕДЬ И ВОСПРОИЗВЕДЕНИЕ".to_string(), None));
                 items.push((
                     Some((IconKind::PlayNext, pal.accent)),
@@ -10044,106 +10156,108 @@ impl AppState {
                     "Добавить в конец очереди".to_string(),
                     Some(Action::CtxAddToQueue(track.clone())),
                 ));
-                items.push((
-                    Some((IconKind::Radio, pal.accent)),
-                    "Моя волна по треку".to_string(),
-                    Some(Action::CtxTrackRadio(track.clone())),
-                ));
-                items.push((
-                    Some((IconKind::Sparkles, pal.plus)),
-                    "Похожие треки".to_string(),
-                    Some(Action::CtxSimilarTracks(track.clone())),
-                ));
+                if !is_ext {
+                    items.push((
+                        Some((IconKind::Radio, pal.accent)),
+                        "Моя волна по треку".to_string(),
+                        Some(Action::CtxTrackRadio(track.clone())),
+                    ));
+                    items.push((
+                        Some((IconKind::Sparkles, pal.plus)),
+                        "Похожие треки".to_string(),
+                        Some(Action::CtxSimilarTracks(track.clone())),
+                    ));
 
-                items.push((None, "ОФЛАЙН И ОРИГИНАЛ".to_string(), None));
-                let is_dl = self.downloaded_ids.contains(&track.id);
-                items.push((
-                    Some((IconKind::Download, if is_dl { pal.red } else { pal.green })),
-                    if is_dl {
-                        "Удалить из офлайн-кэша".to_string()
-                    } else {
-                        "Скачать офлайн".to_string()
-                    },
-                    Some(Action::CtxToggleDownload(track.clone())),
-                ));
-                let has_override = AppConfig::lookup_uncensored_override(&track.id).is_some();
-                if !track.id.starts_with("sc:") && !track.id.starts_with("yt:") {
+                    items.push((None, "ОФЛАЙН И ОРИГИНАЛ".to_string(), None));
+                    let is_dl = self.downloaded_ids.contains(&track.id);
+                    items.push((
+                        Some((IconKind::Download, if is_dl { pal.red } else { pal.green })),
+                        if is_dl {
+                            "Удалить из офлайн-кэша".to_string()
+                        } else {
+                            "Скачать офлайн".to_string()
+                        },
+                        Some(Action::CtxToggleDownload(track.clone())),
+                    ));
+                    let has_override = AppConfig::lookup_uncensored_override(&track.id).is_some();
                     items.push((
                         Some((IconKind::Sparkles, pal.accent)),
                         "Играть оригинал без цензуры (SC/YT)".to_string(),
                         Some(Action::CtxPlayExternalFallback(track.clone())),
                     ));
-                }
-                items.push((
-                    Some((IconKind::Folder, pal.accent)),
+                    items.push((
+                        Some((IconKind::Folder, pal.accent)),
+                        if has_override {
+                            "Заменить файл оригинала...".to_string()
+                        } else {
+                            "Подменить на локальный файл (без цензуры)...".to_string()
+                        },
+                        Some(Action::CtxPickUncensoredFile(track.clone())),
+                    ));
                     if has_override {
-                        "Заменить файл оригинала...".to_string()
-                    } else {
-                        "Подменить на локальный файл (без цензуры)...".to_string()
-                    },
-                    Some(Action::CtxPickUncensoredFile(track.clone())),
-                ));
-                if has_override {
-                    items.push((
-                        Some((IconKind::Trash, pal.red)),
-                        "Убрать подмену оригинала".to_string(),
-                        Some(Action::CtxRemoveUncensoredOverride(track.clone())),
-                    ));
-                }
+                        items.push((
+                            Some((IconKind::Trash, pal.red)),
+                            "Убрать подмену оригинала".to_string(),
+                            Some(Action::CtxRemoveUncensoredOverride(track.clone())),
+                        ));
+                    }
 
-                items.push((None, "ПЛЕЙЛИСТЫ".to_string(), None));
-                for pl in self.playlists.iter().take(4) {
-                    items.push((
-                        Some((IconKind::Playlist, pal.accent)),
-                        pl.title.clone(),
-                        Some(Action::CtxAddToPlaylist(
-                            pl.uid,
-                            pl.kind,
+                    items.push((None, "ПЛЕЙЛИСТЫ".to_string(), None));
+                    for pl in self.playlists.iter().take(4) {
+                        items.push((
+                            Some((IconKind::Playlist, pal.accent)),
                             pl.title.clone(),
-                            track.clone(),
-                        )),
-                    ));
-                }
-                items.push((
-                    Some((IconKind::Plus, pal.green)),
-                    "Создать новый плейлист...".to_string(),
-                    Some(Action::CtxCreatePlaylistWithTrack),
-                ));
-                if let Some((uid, kind, idx)) = *playlist_ctx {
+                            Some(Action::CtxAddToPlaylist(
+                                pl.uid,
+                                pl.kind,
+                                pl.title.clone(),
+                                track.clone(),
+                            )),
+                        ));
+                    }
                     items.push((
-                        Some((IconKind::Trash, pal.red)),
-                        "Удалить из плейлиста".to_string(),
-                        Some(Action::CtxRemoveFromPlaylist(uid, kind, idx)),
+                        Some((IconKind::Plus, pal.green)),
+                        "Создать новый плейлист...".to_string(),
+                        Some(Action::CtxCreatePlaylistWithTrack),
                     ));
+                    if let Some((uid, kind, idx)) = *playlist_ctx {
+                        items.push((
+                            Some((IconKind::Trash, pal.red)),
+                            "Удалить из плейлиста".to_string(),
+                            Some(Action::CtxRemoveFromPlaylist(uid, kind, idx)),
+                        ));
+                    }
                 }
 
                 items.push((None, "ПЕРЕХОД И ССЫЛКИ".to_string(), None));
-                if track.artist_list.len() > 1 {
-                    for (aid, name) in &track.artist_list {
+                if !is_ext {
+                    if track.artist_list.len() > 1 {
+                        for (aid, name) in &track.artist_list {
+                            items.push((
+                                Some((IconKind::Artist, pal.text)),
+                                format!("Артист: {name}"),
+                                Some(Action::CtxGoArtist(aid.clone(), name.clone())),
+                            ));
+                        }
+                    } else if let Some(ref aid) = track.artist_id {
                         items.push((
                             Some((IconKind::Artist, pal.text)),
-                            format!("Артист: {name}"),
-                            Some(Action::CtxGoArtist(aid.clone(), name.clone())),
+                            "Перейти к исполнителю".to_string(),
+                            Some(Action::CtxGoArtist(aid.clone(), track.artists.clone())),
                         ));
                     }
-                } else if let Some(ref aid) = track.artist_id {
-                    items.push((
-                        Some((IconKind::Artist, pal.text)),
-                        "Перейти к исполнителю".to_string(),
-                        Some(Action::CtxGoArtist(aid.clone(), track.artists.clone())),
-                    ));
-                }
-                if let Some(ref alid) = track.album_id {
-                    let alb_lbl = if track.album_title.is_empty() {
-                        "Перейти к альбому".to_string()
-                    } else {
-                        format!("Альбом: {}", track.album_title)
-                    };
-                    items.push((
-                        Some((IconKind::Album, pal.text)),
-                        alb_lbl,
-                        Some(Action::CtxGoAlbum(alid.clone(), track.album_title.clone())),
-                    ));
+                    if let Some(ref alid) = track.album_id {
+                        let alb_lbl = if track.album_title.is_empty() {
+                            "Перейти к альбому".to_string()
+                        } else {
+                            format!("Альбом: {}", track.album_title)
+                        };
+                        items.push((
+                            Some((IconKind::Album, pal.text)),
+                            alb_lbl,
+                            Some(Action::CtxGoAlbum(alid.clone(), track.album_title.clone())),
+                        ));
+                    }
                 }
                 items.push((
                     Some((IconKind::Copy, pal.muted)),
@@ -10155,17 +10269,19 @@ impl AppState {
                     "Копировать название".to_string(),
                     Some(Action::CtxCopyTitle(track.clone())),
                 ));
-                items.push((
-                    Some((IconKind::Dislike, pal.red)),
-                    "Не нравится".to_string(),
-                    Some(Action::CtxDislike(track.clone())),
-                ));
+                if !is_ext {
+                    items.push((
+                        Some((IconKind::Dislike, pal.red)),
+                        "Не нравится".to_string(),
+                        Some(Action::CtxDislike(track.clone())),
+                    ));
+                }
                 (*x, *y, 278)
             }
         };
 
-        let row_h = 27;
-        let hdr_h = 19;
+        let row_h = 24;
+        let hdr_h = 17;
         let mh: i32 = items
             .iter()
             .map(|(_, _, a)| if a.is_some() { row_h } else { hdr_h })
@@ -10173,6 +10289,19 @@ impl AppState {
             + 12;
         let mx = menu_x.clamp(8, (w - mw - 8).max(8));
         let my = menu_y.clamp(8, (h - mh - 8).max(8));
+
+        // Full-screen blocker so clicking OUTSIDE closes menu without triggering background tracks/buttons!
+        self.hits.push(HitZone {
+            rect: RECT::new(0, 0, w, h),
+            action: Action::CloseContextMenu,
+            hand: false,
+        });
+        // Menu body blocker so clicking headers/padding doesn't close menu or click through!
+        self.hits.push(HitZone {
+            rect: RECT::new(mx, my, mx + mw, my + mh),
+            action: Action::NoOp,
+            hand: false,
+        });
 
         draw_round_rect(
             hdc,
@@ -10699,6 +10828,15 @@ impl AppState {
                 let tracks = self.filtered_view_tracks();
                 self.download_tracks_batch(tracks);
             }
+            Action::CloseContextMenu => {
+                self.ctx_menu = None;
+                self.invalidate();
+            }
+            Action::DismissError => {
+                self.error_msg = None;
+                self.error_until = None;
+                self.invalidate();
+            }
             Action::NoOp => {}
             Action::OpenCreatePlaylistModal => {
                 self.pending_playlist_track = None;
@@ -11084,9 +11222,15 @@ impl AppState {
                 self.show_toast(format!("Скопировано: {s}"));
             }
             Action::CtxCopyLink(tr) => {
-                let link = match &tr.album_id {
-                    Some(aid) if !aid.is_empty() => format!("https://music.yandex.ru/album/{aid}/track/{}", tr.id),
-                    _ => format!("https://music.yandex.ru/track/{}", tr.id),
+                let link = if let Some(sc_id) = tr.id.strip_prefix("sc:") {
+                    format!("https://soundcloud.com/tracks/{sc_id}")
+                } else if let Some(yt_id) = tr.id.strip_prefix("yt:") {
+                    format!("https://www.youtube.com/watch?v={yt_id}")
+                } else {
+                    match &tr.album_id {
+                        Some(aid) if !aid.is_empty() => format!("https://music.yandex.ru/album/{aid}/track/{}", tr.id),
+                        _ => format!("https://music.yandex.ru/track/{}", tr.id),
+                    }
                 };
                 copy_text_to_clipboard(self.hwnd, &link);
                 self.show_toast(format!("Ссылка скопирована: {link}"));
@@ -11364,6 +11508,7 @@ impl AppState {
                 self.invalidate();
             }
             Action::SeekToMs(ms) => {
+                self.lyrics_manual_until = None;
                 self.audio.seek(Duration::from_millis(ms));
                 self.invalidate();
             }
@@ -11428,11 +11573,14 @@ impl AppState {
         self.mouse_x = x;
         self.mouse_y = y;
 
-        // Close context menu if clicking outside it
+        // Close context menu if clicking outside it; keep open if clicking non-interactive header/padding
         if self.ctx_menu.is_some() {
             for h in self.hits.iter().rev() {
                 if h.rect.contains(x, y) {
                     let act = h.action.clone();
+                    if matches!(act, Action::NoOp) {
+                        return;
+                    }
                     if matches!(act, Action::CtxCreatePlaylistWithTrack) {
                         self.pending_playlist_track = match self.ctx_menu.as_ref() {
                             Some(ContextMenu::Track { track, .. }) => Some(track.clone()),
@@ -11811,8 +11959,12 @@ impl AppState {
     }
 
     fn on_wheel(&mut self, delta: i16) {
+        if !matches!(self.modal, ActiveModal::None) || self.ctx_menu.is_some() {
+            return;
+        }
         // Mouse wheel over volume button or open volume popover smoothly adjusts volume by 5%!
         if self.active_view == ActiveView::Home
+            && !self.immersive_open
             && (self.wave_vol_btn_rect.contains(self.mouse_x, self.mouse_y)
                 || (self.wave_vol_open && self.wave_vol_popover_rect.contains(self.mouse_x, self.mouse_y)))
         {
@@ -11830,10 +11982,14 @@ impl AppState {
         }
         let step = if delta > 0 { -78 } else { 78 };
         let (w, _) = self.client_size();
-        if self.right_drawer == RightDrawer::Queue && self.mouse_x > self.content_right(w) {
+        if self.immersive_open {
+            self.lyrics_scroll = (self.lyrics_scroll + step).max(0);
+            self.lyrics_manual_until = Some(Instant::now() + Duration::from_secs(5));
+        } else if self.right_drawer == RightDrawer::Queue && self.mouse_x > self.content_right(w) {
             self.queue_scroll_y = (self.queue_scroll_y + step).max(0);
         } else if self.right_drawer == RightDrawer::Lyrics && self.mouse_x > self.content_right(w) {
             self.lyrics_scroll = (self.lyrics_scroll + step).max(0);
+            self.lyrics_manual_until = Some(Instant::now() + Duration::from_secs(5));
         } else if self.active_view == ActiveView::Home {
             // Smooth inertial physics on the left Wave wheel!
             self.wheel_scroll_pos = self.scroll_y as f32;
@@ -11858,6 +12014,11 @@ impl AppState {
                 self.invalidate();
                 return;
             }
+            if self.wave_vol_open {
+                self.wave_vol_open = false;
+                self.invalidate();
+                return;
+            }
             if !matches!(self.modal, ActiveModal::None) {
                 self.execute_action(Action::ModalCancel);
                 return;
@@ -11868,6 +12029,12 @@ impl AppState {
             }
             if in_edit {
                 unsafe { SetFocus(self.hwnd) };
+                self.sync_child_controls();
+                self.invalidate();
+                return;
+            }
+            if self.right_drawer != RightDrawer::None {
+                self.right_drawer = RightDrawer::None;
                 self.sync_child_controls();
                 self.invalidate();
                 return;
