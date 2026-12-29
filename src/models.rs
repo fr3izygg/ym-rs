@@ -480,6 +480,8 @@ pub struct RawPlaylistTrackItem {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RotorTracksResult {
+    #[serde(default)]
+    pub radio_session_id: Option<String>,
     pub batch_id: Option<String>,
     pub sequence: Option<Vec<RotorSequenceItem>>,
 }
