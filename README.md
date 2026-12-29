@@ -2,93 +2,105 @@
 
 # ✦ YM-RS
 
-### Ультралёгкий нативный клиент Яндекс Музыки на чистом Rust + Win32
+### Ultra-Lightweight Native Yandex Music Desktop Client in Rust + Win32
 
-*Интерфейс Яндекс Музыки 2026 · **4–12 МБ ОЗУ** вместо 1.3 ГБ Electron · SoundCloud & YouTube · Режим «Без цензуры» · Итоги*
+*2026 Yandex Music UI · **4–12 MB RAM** instead of 1.3 GB Electron · SoundCloud & YouTube · Uncensored Originals · Wrapped Stats*
 
+**[🇬🇧 English](README.md) · [🇷🇺 Русский](README.ru.md)**
+
+[![Release](https://img.shields.io/github/v/release/fr3izygg/ym-rs?style=flat-square&color=FFCC00&label=Release)](https://github.com/fr3izygg/ym-rs/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/fr3izygg/ym-rs/total?style=flat-square&color=22C55E&label=Downloads)](https://github.com/fr3izygg/ym-rs/releases)
+[![CI](https://img.shields.io/github/actions/workflow/status/fr3izygg/ym-rs/ci.yml?branch=main&style=flat-square&label=Build)](https://github.com/fr3izygg/ym-rs/actions/workflows/ci.yml)
 ![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D4?style=flat-square&logo=windows)
-![Language](https://img.shields.io/badge/Rust-Native%20Win32%20GDI-DEA584?style=flat-square&logo=rust)
 ![RAM](https://img.shields.io/badge/RAM-4--12%20MB-22C55E?style=flat-square)
-![Binary](https://img.shields.io/badge/Binary-~3.3%20MB-FFCC00?style=flat-square)
+![Binary](https://img.shields.io/badge/Binary-~3.4%20MB-FFCC00?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-A855F7?style=flat-square)
+
+<br />
+
+### ⬇️ [Download `ym-rs.exe` (Windows x64 — Latest Release)](https://github.com/fr3izygg/ym-rs/releases/latest)
+<sub>Single portable <code>.exe</code> (~3.4 MB) · No installer · No WebView2 · No <code>ffmpeg</code> required</sub>
 
 </div>
 
 ---
 
-## Зачем нужен YM-RS?
+## Why YM-RS?
 
-Официальный десктопный клиент Яндекс Музыки работает на **Electron (Chromium)** и легко съедает **800–1350 МБ оперативной памяти** в фоне. **YM-RS** написан с нуля на чистом **Rust** поверх нативных **Win32 GDI**, **WinHTTP**, **WASAPI (`rodio` / `symphonia`)** и **WinRT SMTC** — без браузерного движка, без WebView2, без `ffmpeg` и без внешних зависимостей.
+The official Yandex Music desktop app runs on **Electron (Chromium)** and routinely consumes **900–1,350 MB of RAM** in the background. **YM-RS** is written from scratch in pure **Rust** on top of native **Win32 GDI**, **WinHTTP**, **WASAPI (`rodio` / `symphonia`)**, and **WinRT SMTC** — zero browser engine, zero Electron bloat, and instant cold startup.
 
-| Параметр | Официальный клиент (Electron) | **YM-RS (Rust + Win32)** |
+| Metric | Official App (Electron) | **YM-RS (Rust + Win32)** |
 | :--- | :---: | :---: |
-| Потребление ОЗУ (Working Set) | ~900 – 1 350 МБ | **~4 – 12 МБ** |
-| Размер исполняемого файла | ~350+ МБ | **~3.3 МБ** (1 `.exe`) |
-| Время запуска | 4 – 8 сек | **< 0.3 сек** |
-| SoundCloud & YouTube в одном плеере | Нет | **Да (поиск, ссылки, перенос)** |
-| Подмена зацензуренных / удалённых треков | Нет | **Да (авто SC/YT + локальный файл)** |
-| DSP-эквалайзер, `Slowed + Reverb`, R128 | Частично | **Полный real-time DSP** |
-| Discord Rich Presence из коробки | Только через плагины | **Встроен (Win32 Named Pipe)** |
+| Memory usage (Working Set) | ~900 – 1,350 MB | **~4 – 12 MB** |
+| Executable size | ~350+ MB | **~3.4 MB** (single `.exe`) |
+| Cold startup time | 4 – 8 s | **< 0.3 s** |
+| SoundCloud & YouTube in one player | No | **Yes (search, links, migration)** |
+| Uncensored / unavailable track fallback | No | **Yes (auto SC/YT + local file)** |
+| Real-time DSP EQ, `Slowed + Reverb`, R128 | Partial | **Full real-time DSP** |
+| Discord Rich Presence out of the box | Plugins only | **Built-in (Win32 Named Pipe)** |
 
 ---
 
-## Скриншоты
+## Screenshots
 
 <details open>
-<summary><b>Моя волна (2026) · Мульти-поиск · Твои Итоги · Экран входа</b></summary>
+<summary><b>My Wave (2026 UI) · Multi-Service Search · Wrapped Stats · Login Screen</b></summary>
 
-| Моя волна (4–6 МБ ОЗУ) | Мульти-сервисный поиск (YM + SC + YT) |
+| My Wave (2026 Native UI) | Multi-Service Search (YM + SC + YT) |
 | :---: | :---: |
-| ![Моя волна](docs/wave.png) | ![Поиск](docs/search.png) |
+| ![My Wave](docs/wave.png) | ![Search](docs/search.png) |
 
-| Твои Итоги (Spotify Wrapped стиль) | Экран входа |
+| Listening Stats ("Wrapped" Style) | 2-Step Login Screen |
 | :---: | :---: |
-| ![Твои Итоги](docs/stats.png) | ![Вход](docs/login.png) |
+| ![Stats](docs/stats.png) | ![Login](docs/login.png) |
 
 </details>
 
 ---
 
-## Ключевые возможности
+## Key Features
 
-### ✦ Интерфейс Яндекс Музыки 2026 и «Моя волна»
-- Полномасштабная сцена **«Моя волна»** с аудио-реактивным жёлто-маджентовым шаром (zero-alloc DIB, 25 FPS), встроенным геометрическим шрифтом **`Onest`** и тёмной рамкой Windows 11.
-- Инерционное левое колесо с быстрой кнопкой `▶` при наведении, закреплённой точкой возврата **«Моя волна»**, мгновенным запуском сольных треков артиста и всплывающей вертикальной шторкой громкости.
-- Полная настройка волны (занятие, характер, настроение, язык), кнопка **«Встряхнуть»**, вкладка **«Потоки»**, «Для вас и Тренды», «Свели в AI-сет», «Новые релизы», «Чарт Топ-100» и «Похожие треки».
-- 3 темы оформления: **Яндекс 2026**, **Графит** и **Светлая**.
+### ✦ 2026 Yandex Music Interface & "My Wave"
+- Full-scale **My Wave** stage with an audio-reactive yellow/magenta orb (zero-alloc DIB, 25 FPS), embedded geometric **`Onest`** typography, and native Windows 11 dark titlebar.
+- Inertial curved left wheel with hover `▶` quick-play buttons, pinned **My Wave** reset card, solo-first artist playback, and a floating vertical volume popover.
+- Complete Wave customization (activity, character, mood, language), **Shake Wave**, **Stations ("Потоки")**, **For You & Trends**, **AI-Set**, **New Releases**, **Top-100 Chart**, and **Similar Tracks**.
+- 3 built-in themes: **Yandex 2026**, **Graphite**, and **Light**.
 
-### 🌐 Мульти-сервис: Яндекс Музыка + SoundCloud + YouTube / YouTube Music
-- Переключатель источника прямо в поиске: `Яндекс Музыка` | `SoundCloud` | `YouTube` | `Все сервисы`.
-- **Универсальный разбор любых ссылок в поиске**: вставь ссылку на **трек, плейлист, альбом, артиста, профиль, лайки SoundCloud (`.../likes`), короткую `on.soundcloud.com` или YouTube-канал (`@handle` / `/channel/...`)** — клиент сам откроет нужную карточку или запустит трек.
-- **Чистый Rust-ремуксер `fMP4 → ADTS AAC`**: треки SoundCloud (HLS + progressive MP3) играют напрямую без `ffmpeg`.
-- **Перенос плейлистов `В Яндекс ↗`**: любой плейлист SoundCloud, YouTube или импортированный из файла можно в один клик автоматически сматчить с каталогом Яндекс Музыки и сохранить как нативный плейлист в твоём аккаунте (в FLAC/HQ).
+### 🌐 Multi-Service: Yandex Music + SoundCloud + YouTube / YouTube Music
+- Source switcher pills right inside Search: `Yandex Music` | `SoundCloud` | `YouTube` | `All Services`.
+- **Universal URL resolver in Search**: paste any **track, playlist, album, artist, SoundCloud profile/likes (`.../likes`), short `on.soundcloud.com`, YouTube channel (`@handle` / `/channel/...`), or Yandex Music URL** to immediately open the matching card or start playback.
+- **Pure-Rust `fMP4 → ADTS AAC` demuxer**: SoundCloud HLS and progressive MP3 streams play natively without `ffmpeg` (and automatically skip DRM-encrypted label uploads).
+- **1-Click Playlist Migration (`To Yandex ↗`)**: convert any SoundCloud, YouTube, or imported `.m3u8`/`.json`/`.txt` playlist into a native Yandex Music playlist in your account (matched to FLAC/HQ tracks in batches).
 
-### 🔓 Режим «Без цензуры (Оригиналы SC/YT)» и авто-фоллбек
-- Переключатель **`Без ценз.`** в сайдбаре и в настройках: при включении автоматически подменяет зацензуренные `18+` / `Explicit` потоки Яндекс Музыки на незацензуренный оригинал с **SoundCloud / YouTube** (с умной проверкой совпадения названия, длительности и отсевом `slowed`/`remix`/`cover`).
-- **Авто-фоллбек удалённых треков**: если трек удалён или недоступен в регионе в Яндексе, плеер сам подхватит его с SoundCloud / YouTube.
-- В контекстном меню ПКМ на любом треке доступны **«Играть оригинал без цензуры (SC/YT)»** и **«Подменить на локальный файл...»** (`.mp3`/`.flac`/`.wav`/`.ogg`/`.m4a`).
+### 🔓 Uncensored Mode (SC/YT Originals) & Auto-Fallback
+- Dedicated **`Uncensored`** toggle in the sidebar and Settings: when enabled, automatically replaces censored `Explicit` Yandex streams with clean uncensored originals from **SoundCloud / YouTube** (with duration matching and anti-remix/slowed/cover filtering).
+- **Unavailable track auto-fallback**: if a track is region-locked or removed from Yandex Music, YM-RS seamlessly streams it from SoundCloud / YouTube.
+- Right-click any track to **Play uncensored original (SC/YT)** or **Bind a local audio file** (`.mp3`/`.flac`/`.wav`/`.ogg`/`.m4a`).
 
-### 📊 «Итоги» (Подробная статистика прослушиваний)
-- Периоды `За всё время`, `30 дней`, `7 дней` (история хранится локально в `%APPDATA%\ym-rs\stats.json`).
-- Персональный музыкальный портрет (архетип слушателя), стрик активных дней, процент дослушиваний vs скипов, доля `18+`, 24-часовой график активности с пиковым часом и любимым днём недели, разбивка по источникам (`YM / SC / YT`).
-- Кликабельные **Топ-10 исполнителей** и **Топ-10 треков на репите**, сборка **Плейлиста Топ-треков** в 1 клик и копирование текстовой карточки итогов.
+### 📊 Listening Stats (Spotify Wrapped / Yandex Year-in-Review Style)
+- Period filters (`All Time`, `30 Days`, `7 Days`) stored strictly locally in `%APPDATA%\ym-rs\stats.json`.
+- Personal listener archetype, daily listening streak, completion vs skip rate, explicit ratio, 24-hour activity bar chart with peak hour & favorite weekday, and source breakdown (`YM / SC / YT`).
+- Clickable **Top-10 Artists** & **Top-10 Tracks**, 1-click **Generate Top Tracks Playlist**, and **Copy Stats Card**.
 
-### 🎧 Аудио-движок, DSP, Тексты и Интеграции
-- **FLAC Lossless / MP3 320**, нормализация громкости **EBU R128 (`-14 LUFS`)**, выбор устройства вывода аудио, предзагрузка следующего трека (**gapless**) и настраиваемый **плавный кроссфейд** (`2с` / `3с` / `5с`).
-- **5-полосный real-time DSP-эквалайзер** (9 пресетов), скорость воспроизведения (`0.75x – 2.0x`), встроенный стерео-ревербератор Шрёдера (**`Slowed + Reverb`** / **`Nightcore`**).
-- **Синхронизированные караоке-тексты из 5 источников** (`Яндекс` → `LRCLIB` → `NetEase` → `Genius` → `Lyrics.ovh`) с подстройкой тайминга (`-0.5с` / `+0.5с`), копированием цитат по ПКМ и кэшем.
-- **Экспорт / Импорт плейлистов** (`.m3u8` / `.json` / `.txt`) и **поиск/удаление дублей** одной кнопкой.
-- **Windows 11 SMTC** (карточка с обложкой и медиа-клавишами), **Discord Rich Presence**, офлайн-скачивание треков и плейлистов, таймер сна, мини-плеер и системный трей.
-- Живой **график RAM** в сайдбаре с очисткой рабочего набора по клику.
+### 🎧 Audio Engine, DSP, Lyrics & System Integrations
+- **FLAC Lossless / MP3 320**, **EBU R128 loudness normalization (`-14 LUFS`)**, output audio device picker, **gapless preloading**, and configurable **smooth crossfade** (`2s` / `3s` / `5s`).
+- **5-band real-time biquad DSP EQ** (9 presets), playback speed (`0.75x – 2.0x`), and a built-in stereo Schroeder reverb (**`Slowed + Reverb`** / **`Nightcore`**).
+- **5-source synced karaoke lyrics** (`Yandex` → `LRCLIB` → `NetEase` → `Genius` → `Lyrics.ovh`) with timing offset (`-0.5s` / `+0.5s`), right-click lyric quote copy, and disk cache.
+- **Playlist Export / Import** (`.m3u8` / `.json` / `.txt`) and **1-click duplicate removal**.
+- **Windows 11 SMTC** (WinRT COM media card with cover art & hardware keys), **Discord Rich Presence**, offline track/playlist downloads, sleep timer, mini-player, system tray, and live **RAM sparkline** with 1-click working-set trim.
 
 ---
 
-## Быстрый старт и сборка
+## Quick Start
 
-### Требования (Windows 10 / 11 x64)
-- [Rustup](https://rustup.rs/) (toolchain `stable-x86_64-pc-windows-gnullvm` или `stable-x86_64-pc-windows-msvc`)
+### Option 1: Download Prebuilt Binary (Recommended)
+1. Download `ym-rs.exe` from the **[Latest Release](https://github.com/fr3izygg/ym-rs/releases/latest)**.
+2. Run `ym-rs.exe` and click **Open Yandex ID in browser**.
+3. Copy the redirected browser URL, click **Paste**, and hit **Sign in**.
 
-### Сборка из исходников
+### Option 2: Build from Source (Windows 10 / 11 x64)
+
+Requirements: [Rustup](https://rustup.rs/) (`stable-x86_64-pc-windows-msvc` or `stable-x86_64-pc-windows-gnullvm`).
 
 ```powershell
 git clone https://github.com/fr3izygg/ym-rs.git
@@ -96,27 +108,22 @@ cd ym-rs
 cargo build --release
 ```
 
-Либо просто запусти `build.bat` (соберёт `target\release\ym-rs.exe`) и `run.bat`.
-
-### Авторизация
-1. Запусти `ym-rs.exe` и нажми **«Открыть Яндекс ID в браузере»**.
-2. После входа скопируй адрес открывшейся страницы из браузера.
-3. Нажми **«Вставить»** (токен извлечётся автоматически) → **«Войти в Яндекс Музыку»**.
+Output binary: `target\release\ym-rs.exe` (~3.4 MB). You can also use `build.bat` and `run.bat`.
 
 ---
 
-## Приватность и хранение данных
+## Privacy & Local Storage
 
-Все пользовательские данные хранятся **строго локально** в `%APPDATA%\ym-rs\`:
-- `config.json` — OAuth-токен, настройки плеера и сохранённые внешние плейлисты.
-- `stats.json` — локальная статистика для вкладки «Итоги».
-- `uncensored_overrides.json` — привязки локальных оригиналов без цензуры.
-- `covers/`, `lyrics/`, `downloads/`, `ext_cache/` — дисковые кэши с авто-лимитами.
+All user data stays **100% local** inside `%APPDATA%\ym-rs\`:
+- `config.json` — OAuth token, settings, and saved external/imported playlists.
+- `stats.json` — local listening history for the Stats view.
+- `uncensored_overrides.json` — manual local audio file overrides.
+- `covers/`, `lyrics/`, `downloads/`, `ext_cache/` — size-capped disk caches.
 
-Клиент общается напрямую с официальными API и **не собирает никакой телеметрии**.
+YM-RS connects directly to the upstream music APIs and sends **zero telemetry**.
 
 ---
 
-## Дисклеймер
+## Disclaimer
 
-**YM-RS** — независимый неофициальный open-source клиент, не связанный с ООО «Яндекс». Все права на торговые марки принадлежат их правообладателям. Распространяется под лицензией [MIT](LICENSE).
+**YM-RS** is an independent, unofficial open-source desktop client and is not affiliated with Yandex LLC. All trademarks belong to their respective owners. Licensed under the [MIT License](LICENSE).

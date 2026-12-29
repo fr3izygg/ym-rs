@@ -1,0 +1,72 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.2.0)"
+        required: true
+        default: "v0.2.0"
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    name: Build & Publish Windows x64 Release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test
+
+      - name: Build release executable
+        run: cargo build --release --locked
+
+      - name: Package release assets & SHA256
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "${{ inputs.tag }}" }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\release\ym-rs.exe dist\ym-rs.exe
+          Compress-Archive -Path target\release\ym-rs.exe,README.md,README.ru.md,LICENSE -DestinationPath "dist\ym-rs-$tag-win-x64.zip" -Force
+          $hExe = (Get-FileHash dist\ym-rs.exe -Algorithm SHA256).Hash.ToLower()
+          $hZip = (Get-FileHash "dist\ym-rs-$tag-win-x64.zip" -Algorithm SHA256).Hash.ToLower()
+          @(
+            "$hExe  ym-rs.exe"
+            "$hZip  ym-rs-$tag-win-x64.zip"
+          ) | Set-Content -Encoding ascii dist\SHA256SUMS.txt
+          Write-Output "TAG=$tag" >> $env:GITHUB_ENV
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: "YM-RS ${{ env.TAG }} (Windows x64)"
+          generate_release_notes: true
+          body: |
+            ## ✦ YM-RS ${{ env.TAG }} — Native Rust Yandex Music Client (Windows x64)
+
+            **Direct portable download:** grab `ym-rs.exe` below and run — no installer, no WebView2, no `ffmpeg` required (~3.4 MB binary, ~4–12 MB RAM).
+
+            ### Highlights
+            - 2026 Yandex Music native Win32 GDI UI with audio-reactive **My Wave** orb & embedded `Onest` font
+            - Multi-service search & playback: **Yandex Music + SoundCloud + YouTube / YouTube Music** + universal URL resolver
+            - **Uncensored Mode (SC/YT Originals)** & automatic unavailable track fallback
+            - **1-click Playlist Migration (`To Yandex ↗`)**, `.m3u8`/`.json`/`.txt` export/import & duplicate cleanup
+            - **Listening Stats ("Wrapped")**, 5-band DSP EQ, `Slowed + Reverb`, R128 (`-14 LUFS`), crossfade, 5-source synced lyrics, Windows 11 SMTC & Discord Rich Presence
+          files: |
+            dist/ym-rs.exe
+            dist/ym-rs-${{ env.TAG }}-win-x64.zip
+            dist/SHA256SUMS.txt
