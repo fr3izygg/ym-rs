@@ -1,0 +1,19 @@
+[package]
+name = "ym-rs"
+version = "0.2.0"
+edition = "2021"
+description = "Ultra-lightweight native Win32 Yandex Music client in Rust"
+
+[dependencies]
+rodio = { version = "0.19", default-features = false, features = ["symphonia-mp3", "symphonia-aac", "symphonia-isomp4", "symphonia-flac"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+md-5 = "0.10"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+rand = "0.8"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

@@ -1,0 +1,20 @@
+# Rust build artifacts
+/target
+**/*.rs.bk
+
+# Logs & temporary files
+*.log
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db
+
+# Local user configs / tokens / caches (never commit!)
+config.json
+stats.json
+uncensored_overrides.json
+covers/
+lyrics/
+downloads/
+ext_cache/
+yt-dlp.exe
