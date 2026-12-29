@@ -1,4 +1,7 @@
-use crate::api::{extract_token, LyricsResult, WaveSettings, YandexMusicClient, OAUTH_URL};
+use crate::api::{
+    extract_token, LyricsResult, WaveSessionFeedback, WaveSessionResponse, WaveSettings,
+    YandexMusicClient, OAUTH_URL,
+};
 use crate::audio::{list_output_devices, AudioEngine, EQ_LABELS, EQ_PRESETS};
 use crate::config::{AppConfig, LocalPlaylist, SavedTrack};
 use crate::crypto::LyricLine;
@@ -28,7 +31,7 @@ use crate::mem::{current_ram_mb, trim_working_set};
 use crate::models::{
     format_ms, format_total_duration, AlbumDetail, AlbumSummary, ArtistBriefInfo, ArtistSummary,
     ChartTrackEntry, HomeFeed, PlaylistSummary, RecentContextTarget, SearchAllResult,
-    StationSummary, Track,
+    StationSummary, Track, WaveModel,
 };
 use crate::win_ffi::*;
 use rand::Rng;
@@ -271,7 +274,6 @@ enum ActiveView {
     ExternalProfile,
     Artist { id: String, name: String },
     Album { id: String, title: String },
-    TrackRadio { track_id: String, title: String },
     SimilarTracks { track_id: String, title: String },
 }
 
@@ -497,10 +499,6 @@ enum WorkerEvent {
         detail: AlbumDetail,
         auto_play: bool,
     },
-    TrackRadioLoaded {
-        track_id: String,
-        tracks: Vec<Track>,
-    },
     SimilarTracksLoaded {
         track_id: String,
         tracks: Vec<Track>,
@@ -545,11 +543,11 @@ enum WorkerEvent {
         source: String,
         tracks: Vec<Track>,
     },
+    WaveLastSynced(WaveModel),
     WaveLoaded {
+        request_id: u64,
         station: String,
-        session_id: Option<String>,
-        tracks: Vec<Track>,
-        batch_id: Option<String>,
+        response: WaveSessionResponse,
         append: bool,
         auto_play: bool,
     },
@@ -844,15 +842,23 @@ struct AppState {
     pending_playlist_track: Option<Track>,
     ctx_menu: Option<ContextMenu>,
 
-    // Wave & Stations state
+    // Wave & Stations state (1:1 with official desktop VibeContext)
     active_station: String,
     active_station_name: String,
+    wave_display_title: String,
     wave_settings: WaveSettings,
     wave_draft: WaveSettings,
+    wave_reshuffle: bool,
+    wave_request_id: u64,
+    wave_is_active_context: bool,
     wave_session_id: Option<String>,
     wave_batch_id: Option<String>,
+    wave_track_batches: HashMap<String, String>,
+    wave_pending_feedbacks: Vec<WaveSessionFeedback>,
+    wave_terminated: bool,
     wave_tracks: Vec<Track>,
     wave_recent_ids: VecDeque<String>,
+    wave_recent_full_ids: VecDeque<String>,
     wave_loading_more: bool,
     stations: Vec<StationSummary>,
     stations_loading: bool,
@@ -871,7 +877,6 @@ struct AppState {
     chart_entries: Vec<ChartTrackEntry>,
     artist_briefs: HashMap<String, ArtistBriefInfo>,
     album_details: HashMap<String, AlbumDetail>,
-    radio_tracks: HashMap<String, Vec<Track>>,
     similar_tracks_map: HashMap<String, Vec<Track>>,
     downloaded_ids: HashSet<String>,
     downloading_ids: HashSet<String>,
@@ -1082,12 +1087,20 @@ impl AppState {
             ctx_menu: None,
             active_station: "user:onyourwave".to_string(),
             active_station_name: "Моя волна".to_string(),
+            wave_display_title: "Моя волна".to_string(),
             wave_settings: WaveSettings::default(),
             wave_draft: WaveSettings::default(),
+            wave_reshuffle: false,
+            wave_request_id: 0,
+            wave_is_active_context: false,
             wave_session_id: None,
             wave_batch_id: None,
+            wave_track_batches: HashMap::new(),
+            wave_pending_feedbacks: Vec::new(),
+            wave_terminated: false,
             wave_tracks: Vec::new(),
             wave_recent_ids: VecDeque::with_capacity(48),
+            wave_recent_full_ids: VecDeque::with_capacity(48),
             wave_loading_more: false,
             stations: Vec::new(),
             stations_loading: false,
@@ -1104,7 +1117,6 @@ impl AppState {
             chart_entries: Vec::new(),
             artist_briefs: HashMap::new(),
             album_details: HashMap::new(),
-            radio_tracks: HashMap::new(),
             similar_tracks_map: HashMap::new(),
             downloaded_ids,
             downloading_ids: HashSet::new(),
@@ -1679,11 +1691,118 @@ impl AppState {
                 }
             });
         }
-        // 5. Active Wave
-        self.fetch_wave(false, false);
+        // 5. Sync Active Wave with Yandex Cloud (`GET /rotor/wave/last`) -> then open fresh session
+        if let Some(c) = self.client.clone() {
+            let tx = self.tx.clone();
+            let hwnd = self.hwnd as usize;
+            thread::spawn(move || {
+                let model = c.wave_last().unwrap_or_default();
+                let _ = tx.send(WorkerEvent::WaveLastSynced(model));
+                unsafe { PostMessageW(hwnd as HWND, WM_APP_EVENT, 0, 0) };
+            });
+        } else {
+            self.fetch_wave(false, false, None);
+        }
     }
 
-    fn fetch_wave(&mut self, append: bool, auto_play: bool) {
+    fn record_recent_wave_track(&mut self, track: &Track) {
+        if !self.wave_recent_ids.contains(&track.id) {
+            if self.wave_recent_ids.len() >= 40 {
+                self.wave_recent_ids.pop_front();
+            }
+            self.wave_recent_ids.push_back(track.id.clone());
+        }
+        let full = track.full_id();
+        if !self.wave_recent_full_ids.contains(&full) {
+            if self.wave_recent_full_ids.len() >= 40 {
+                self.wave_recent_full_ids.pop_front();
+            }
+            self.wave_recent_full_ids.push_back(full);
+        }
+    }
+
+    fn wave_recent_queue_ids(&self, exclude_track_id: Option<&str>) -> Vec<String> {
+        let mut out: Vec<String> = Vec::with_capacity(25);
+        for fid in &self.wave_recent_full_ids {
+            if let Some(ex) = exclude_track_id {
+                if fid == ex || fid.starts_with(&format!("{ex}:")) {
+                    continue;
+                }
+            }
+            if !out.contains(fid) {
+                out.push(fid.clone());
+            }
+        }
+        if let Some(ref cur) = self.current_track {
+            let cf = cur.full_id();
+            let skip = exclude_track_id.map(|ex| ex == cur.id).unwrap_or(false);
+            if !skip && !cur.id.starts_with("sc:") && !cur.id.starts_with("yt:") && !out.contains(&cf) {
+                out.push(cf);
+            }
+        }
+        if out.len() > 25 {
+            out.drain(0..out.len() - 25);
+        }
+        out
+    }
+
+    fn wave_is_customized(&self) -> bool {
+        self.active_station != "user:onyourwave"
+            || self.wave_reshuffle
+            || self.wave_settings.is_custom()
+    }
+
+    fn send_wave_feedback_now(
+        &mut self,
+        kind: &str,
+        track: &Track,
+        total_played_secs: Option<f64>,
+        track_length_secs: Option<f64>,
+    ) {
+        if !self.wave_is_active_context
+            || track.id.starts_with("sc:")
+            || track.id.starts_with("yt:")
+        {
+            return;
+        }
+        let Some(client) = self.client.clone() else { return };
+        let batch_id = self
+            .wave_track_batches
+            .get(&track.id)
+            .cloned()
+            .or_else(|| self.wave_batch_id.clone());
+        let fb = WaveSessionFeedback::track_event(
+            kind,
+            batch_id.clone(),
+            track.full_id(),
+            total_played_secs,
+            track_length_secs,
+        );
+        self.wave_pending_feedbacks.push(fb.clone());
+        if self.wave_pending_feedbacks.len() > 30 {
+            let drop_n = self.wave_pending_feedbacks.len() - 30;
+            self.wave_pending_feedbacks.drain(0..drop_n);
+        }
+        let sid = self.wave_session_id.clone();
+        let st = self.active_station.clone();
+        let kind_owned = kind.to_string();
+        let full_id = track.full_id();
+        thread::spawn(move || {
+            if let Some(ref s) = sid {
+                client.send_wave_session_feedback(s, &fb);
+            } else {
+                client.send_station_feedback(
+                    &st,
+                    batch_id.as_deref(),
+                    &kind_owned,
+                    Some(&full_id),
+                    total_played_secs,
+                );
+            }
+        });
+    }
+
+    fn fetch_wave(&mut self, append: bool, auto_play: bool, track_to_start_from: Option<String>) {
         let Some(client) = self.client.clone() else { return };
         if append && self.wave_loading_more {
             return;
@@ -1691,40 +1810,73 @@ impl AppState {
         if append {
             self.wave_loading_more = true;
         } else {
+            self.wave_request_id = self.wave_request_id.wrapping_add(1);
+            self.wave_loading_more = false;
+            self.wave_terminated = false;
+            self.wave_pending_feedbacks.clear();
             self.loading_view = true;
         }
+        let req_id = self.wave_request_id;
         let station = self.active_station.clone();
-        let seeds = self.wave_settings.build_seeds(&station);
-        let existing_sid = if append { self.wave_session_id.clone() } else { None };
-        let queue_ids: Vec<String> = self.wave_tracks.iter().map(|t| t.full_id()).collect();
-        let last_id = if append {
-            self.wave_tracks.last().map(|t| t.full_id())
+        let seeds = self
+            .wave_settings
+            .build_seeds_with_reshuffle(&station, self.wave_reshuffle);
+        let existing_sid = if append && !self.wave_terminated {
+            self.wave_session_id.clone()
         } else {
             None
+        };
+        let queue_ids: Vec<String> = if append {
+            let src = if self.wave_is_active_context && !self.queue.is_empty() {
+                &self.queue
+            } else {
+                &self.wave_tracks
+            };
+            src.iter()
+                .filter(|t| !t.id.starts_with("sc:") && !t.id.starts_with("yt:"))
+                .map(|t| t.full_id())
+                .collect()
+        } else {
+            self.wave_recent_queue_ids(track_to_start_from.as_deref())
+        };
+        let pending_fbs: Vec<WaveSessionFeedback> = if append {
+            std::mem::take(&mut self.wave_pending_feedbacks)
+        } else {
+            Vec::new()
         };
         let tx = self.tx.clone();
         let hwnd = self.hwnd as usize;
         thread::spawn(move || {
             let ev = if append {
                 if let Some(sid) = existing_sid {
-                    match client.wave_session_next_tracks(&sid, &queue_ids) {
-                        Ok((tracks, batch_id)) => WorkerEvent::WaveLoaded {
+                    match client.wave_session_next_tracks(&sid, &queue_ids, &pending_fbs) {
+                        Ok(response) => WorkerEvent::WaveLoaded {
+                            request_id: req_id,
                             station,
-                            session_id: Some(sid),
-                            tracks,
-                            batch_id,
+                            response,
                             append: true,
                             auto_play,
                         },
-                        Err(e) => WorkerEvent::Error(format!("Моя волна: {e}")),
+                        Err(_) => {
+                            // Session expired/terminated on server -> transparently open fresh session!
+                            match client.wave_session_new(&seeds, &queue_ids, None, true) {
+                                Ok(response) => WorkerEvent::WaveLoaded {
+                                    request_id: req_id,
+                                    station,
+                                    response,
+                                    append: true,
+                                    auto_play,
+                                },
+                                Err(e) => WorkerEvent::Error(format!("Моя волна: {e}")),
+                            }
+                        }
                     }
                 } else {
-                    match client.station_tracks(&station, last_id.as_deref()) {
-                        Ok((tracks, batch_id)) => WorkerEvent::WaveLoaded {
+                    match client.wave_session_new(&seeds, &queue_ids, None, true) {
+                        Ok(response) => WorkerEvent::WaveLoaded {
+                            request_id: req_id,
                             station,
-                            session_id: None,
-                            tracks,
-                            batch_id,
+                            response,
                             append: true,
                             auto_play,
                         },
@@ -1732,17 +1884,100 @@ impl AppState {
                     }
                 }
             } else {
-                match client.wave_session_new(&seeds) {
-                    Ok((session_id, tracks, batch_id)) => WorkerEvent::WaveLoaded {
+                match client.wave_session_new(
+                    &seeds,
+                    &queue_ids,
+                    track_to_start_from.as_deref(),
+                    true,
+                ) {
+                    Ok(response) => WorkerEvent::WaveLoaded {
+                        request_id: req_id,
                         station,
-                        session_id,
-                        tracks,
-                        batch_id,
+                        response,
                         append: false,
                         auto_play,
                     },
                     Err(e) => WorkerEvent::Error(format!("Моя волна: {e}")),
                 }
+            };
+            let _ = tx.send(ev);
+            unsafe { PostMessageW(hwnd as HWND, WM_APP_EVENT, 0, 0) };
+        });
+    }
+
+    fn pick_primary_artist_track_id(info: &ArtistBriefInfo) -> Option<String> {
+        let lower = info.name.to_lowercase();
+        info.popular_tracks
+            .iter()
+            .find(|tr| tr.artist_id.as_deref() == Some(info.id.as_str()))
+            .or_else(|| {
+                info.popular_tracks.iter().find(|tr| {
+                    tr.artist_list.iter().any(|(aid, _)| aid == &info.id)
+                        || tr.artists.to_lowercase().contains(&lower)
+                })
+            })
+            .or_else(|| info.popular_tracks.first())
+            .map(|tr| tr.id.clone())
+    }
+
+    fn start_artist_wave(&mut self, artist_id: String, name: String) {
+        let clean_name = name
+            .strip_prefix("Волна: ")
+            .or_else(|| name.strip_prefix("В стиле: "))
+            .unwrap_or(&name)
+            .to_string();
+        let station = format!("artist:{artist_id}");
+        self.active_wheel_key = Some(station.clone());
+        self.active_station = station.clone();
+        self.active_station_name = format!("В стиле: {clean_name}");
+        self.wave_display_title = format!("В стиле: {clean_name}");
+        self.wave_reshuffle = false;
+        self.wave_settings = WaveSettings::default();
+        self.show_toast(format!("Запускаем волну «В стиле: {clean_name}»..."));
+        self.navigate_to(ActiveView::Home, true);
+
+        if let Some(info) = self.artist_briefs.get(&artist_id).cloned() {
+            let top_tid = Self::pick_primary_artist_track_id(&info);
+            self.fetch_wave(false, true, top_tid);
+            return;
+        }
+
+        let Some(client) = self.client.clone() else { return };
+        self.wave_request_id = self.wave_request_id.wrapping_add(1);
+        self.wave_loading_more = false;
+        self.wave_terminated = false;
+        self.wave_pending_feedbacks.clear();
+        self.loading_view = true;
+        let req_id = self.wave_request_id;
+        let recent_q = self.wave_recent_queue_ids(None);
+        let tx = self.tx.clone();
+        let hwnd = self.hwnd as usize;
+        thread::spawn(move || {
+            let top_tid = match client.artist_brief(&artist_id) {
+                Ok(info) => {
+                    let tid = Self::pick_primary_artist_track_id(&info);
+                    let _ = tx.send(WorkerEvent::ArtistBriefLoaded {
+                        info,
+                        auto_play: false,
+                    });
+                    tid
+                }
+                Err(_) => None,
+            };
+            let mut q = recent_q;
+            if let Some(ref tid) = top_tid {
+                q.retain(|fid| fid != tid && !fid.starts_with(&format!("{tid}:")));
+            }
+            let seeds = vec![station.clone()];
+            let ev = match client.wave_session_new(&seeds, &q, top_tid.as_deref(), true) {
+                Ok(response) => WorkerEvent::WaveLoaded {
+                    request_id: req_id,
+                    station,
+                    response,
+                    append: false,
+                    auto_play: true,
+                },
+                Err(e) => WorkerEvent::Error(format!("Волна по артисту: {e}")),
             };
             let _ = tx.send(ev);
             unsafe { PostMessageW(hwnd as HWND, WM_APP_EVENT, 0, 0) };
@@ -1768,11 +2003,18 @@ impl AppState {
     }
 
     fn start_custom_station_wave(&mut self, station_id: String, name: String) {
+        if let Some(artist_id) = station_id.strip_prefix("artist:") {
+            self.start_artist_wave(artist_id.to_string(), name);
+            return;
+        }
+        self.active_wheel_key = Some(station_id.clone());
         self.active_station = station_id;
         self.active_station_name = name.clone();
+        self.wave_display_title = name.clone();
+        self.wave_reshuffle = false;
         self.show_toast(format!("Запускаем поток «{name}»..."));
         self.navigate_to(ActiveView::Home, true);
-        self.fetch_wave(false, true);
+        self.fetch_wave(false, true, None);
     }
 
     fn open_similar_tracks(&mut self, track: Track) {
@@ -1882,23 +2124,29 @@ impl AppState {
     fn apply_wave_settings_and_reload(&mut self) {
         let Some(client) = self.client.clone() else { return };
         self.wave_settings = self.wave_draft.clone();
+        self.wave_reshuffle = false;
+        self.wave_request_id = self.wave_request_id.wrapping_add(1);
+        self.wave_loading_more = false;
+        self.wave_terminated = false;
+        self.wave_pending_feedbacks.clear();
         self.loading_view = true;
         self.status_msg = Some("Перенастраиваем Мою волну...".into());
+        let req_id = self.wave_request_id;
         let st = self.active_station.clone();
         let settings = self.wave_settings.clone();
         let seeds = settings.build_seeds(&st);
+        let recent_q = self.wave_recent_queue_ids(None);
         let tx = self.tx.clone();
         let hwnd = self.hwnd as usize;
         thread::spawn(move || {
             if st == "user:onyourwave" {
                 let _ = client.apply_wave_settings(&settings);
             }
-            let ev = match client.wave_session_new(&seeds) {
-                Ok((session_id, tracks, batch_id)) => WorkerEvent::WaveLoaded {
+            let ev = match client.wave_session_new(&seeds, &recent_q, None, true) {
+                Ok(response) => WorkerEvent::WaveLoaded {
+                    request_id: req_id,
                     station: st,
-                    session_id,
-                    tracks,
-                    batch_id,
+                    response,
                     append: false,
                     auto_play: true,
                 },
@@ -1911,57 +2159,50 @@ impl AppState {
     }
 
     fn shake_wave(&mut self) {
-        let Some(client) = self.client.clone() else { return };
-        let st = self.active_station.clone();
-        let seeds = self.wave_settings.build_seeds(&st);
-        let old_sid = self.wave_session_id.clone();
-        let bid = self.wave_batch_id.clone();
-        let cur_full_id = self
-            .current_track
-            .as_ref()
-            .map(|t| t.full_id())
-            .or_else(|| self.wave_tracks.first().map(|t| t.full_id()));
-        if let Some(cur) = self.current_track.as_ref() {
-            if !self.wave_recent_ids.contains(&cur.id) {
-                if self.wave_recent_ids.len() >= 40 {
-                    self.wave_recent_ids.pop_front();
-                }
-                self.wave_recent_ids.push_back(cur.id.clone());
-            }
+        if let Some(cur) = self.current_track.clone() {
+            let played_secs = self.audio.snapshot().position_ms as f64 / 1000.0;
+            self.record_recent_wave_track(&cur);
+            self.send_wave_feedback_now("skip", &cur, Some(played_secs), None);
         }
-        let played_secs = self.audio.snapshot().position_ms as f64 / 1000.0;
+        self.wave_reshuffle = true;
+        self.show_toast("Встряхиваем Мою волну (diversity:reshuffle)...".into());
+        self.fetch_wave(false, true, None);
+    }
+
+    fn reset_to_my_wave(&mut self) {
+        if let Some(cur) = self.current_track.clone() {
+            self.record_recent_wave_track(&cur);
+        }
+        self.active_wheel_key = Some("user:onyourwave".into());
+        self.active_station = "user:onyourwave".into();
+        self.active_station_name = "Моя волна".into();
+        self.wave_display_title = "Моя волна".into();
+        self.wave_reshuffle = false;
+        self.wave_settings = WaveSettings::default();
+        self.show_toast("Возвращаем Мою волну...".into());
+
+        let Some(client) = self.client.clone() else { return };
+        self.wave_request_id = self.wave_request_id.wrapping_add(1);
+        self.wave_loading_more = false;
+        self.wave_terminated = false;
+        self.wave_pending_feedbacks.clear();
         self.loading_view = true;
-        self.show_toast("Встряхиваем Мою волну...".into());
+        let req_id = self.wave_request_id;
+        let recent_q = self.wave_recent_queue_ids(None);
         let tx = self.tx.clone();
         let hwnd = self.hwnd as usize;
         thread::spawn(move || {
-            if let Some(ref sid) = old_sid {
-                client.send_wave_session_feedback(
-                    sid,
-                    bid.as_deref(),
-                    "skip",
-                    cur_full_id.as_deref(),
-                    Some(played_secs),
-                );
-            } else {
-                client.send_station_feedback(
-                    &st,
-                    bid.as_deref(),
-                    "skip",
-                    cur_full_id.as_deref(),
-                    Some(played_secs),
-                );
-            }
-            let ev = match client.wave_session_new(&seeds) {
-                Ok((session_id, tracks, batch_id)) => WorkerEvent::WaveLoaded {
-                    station: st,
-                    session_id,
-                    tracks,
-                    batch_id,
+            let _ = client.wave_last_reset();
+            let seeds = vec!["user:onyourwave".to_string()];
+            let ev = match client.wave_session_new(&seeds, &recent_q, None, true) {
+                Ok(response) => WorkerEvent::WaveLoaded {
+                    request_id: req_id,
+                    station: "user:onyourwave".to_string(),
+                    response,
                     append: false,
                     auto_play: true,
                 },
-                Err(e) => WorkerEvent::Error(format!("Встряхнуть волну: {e}")),
+                Err(e) => WorkerEvent::Error(format!("Моя волна: {e}")),
             };
             let _ = tx.send(ev);
             unsafe { PostMessageW(hwnd as HWND, WM_APP_EVENT, 0, 0) };
@@ -2047,32 +2288,20 @@ impl AppState {
     }
 
     fn start_track_radio(&mut self, track: Track) {
-        let tid = track.id.clone();
-        let full = track.full_id();
-        let title = format!("Волна по «{}»", track.title);
-        self.navigate_to(
-            ActiveView::TrackRadio {
-                track_id: tid.clone(),
-                title,
-            },
-            true,
-        );
-        let Some(client) = self.client.clone() else { return };
-        self.loading_view = true;
-        let tx = self.tx.clone();
-        let hwnd = self.hwnd as usize;
-        thread::spawn(move || {
-            let station = format!("track:{full}");
-            let ev = match client.station_tracks(&station, None) {
-                Ok((tracks, _)) => WorkerEvent::TrackRadioLoaded {
-                    track_id: tid,
-                    tracks,
-                },
-                Err(e) => WorkerEvent::Error(format!("Волна по треку: {e}")),
-            };
-            let _ = tx.send(ev);
-            unsafe { PostMessageW(hwnd as HWND, WM_APP_EVENT, 0, 0) };
-        });
+        if track.id.starts_with("sc:") || track.id.starts_with("yt:") {
+            self.show_toast("Волна по треку доступна только для треков Яндекс Музыки".into());
+            return;
+        }
+        let station = format!("track:{}", track.id);
+        self.active_wheel_key = Some(station.clone());
+        self.active_station = station;
+        self.active_station_name = track.title.clone();
+        self.wave_display_title = format!("По треку: {}", track.title);
+        self.wave_reshuffle = false;
+        self.wave_settings = WaveSettings::default();
+        self.show_toast(format!("Запускаем волну по треку «{}»...", track.title));
+        self.navigate_to(ActiveView::Home, true);
+        self.fetch_wave(false, true, Some(track.id));
     }
 
     fn run_search_query(&mut self, query: String) {
@@ -2455,7 +2684,7 @@ impl AppState {
         if new_like {
             self.liked_ids.insert(tid.clone());
             if !self.liked_tracks.iter().any(|t| t.id == tid) {
-                self.liked_tracks.insert(0, track);
+                self.liked_tracks.insert(0, track.clone());
             }
             self.show_toast("Добавлено в «Мне нравится»".into());
         } else {
@@ -2464,21 +2693,15 @@ impl AppState {
             self.show_toast("Убрано из «Мне нравится»".into());
         }
 
+        if self.wave_is_active_context {
+            let fb_kind = if new_like { "like" } else { "unlike" };
+            self.send_wave_feedback_now(fb_kind, &track, None, None);
+        }
+
         let tx = self.tx.clone();
         let hwnd = self.hwnd as usize;
-        let st = self.active_station.clone();
-        let sid = self.wave_session_id.clone();
-        let bid = self.wave_batch_id.clone();
-        let in_wave = self.active_view == ActiveView::Home;
         thread::spawn(move || {
             let res = client.set_like(acc.uid, &full_id, new_like);
-            if res.is_ok() && in_wave && new_like {
-                if let Some(ref s) = sid {
-                    client.send_wave_session_feedback(s, bid.as_deref(), "like", Some(&full_id), None);
-                } else {
-                    client.send_station_feedback(&st, bid.as_deref(), "like", Some(&full_id), None);
-                }
-            }
             if let Err(e) = res {
                 let _ = tx.send(WorkerEvent::LikeReverted {
                     track_id: tid,
@@ -2568,22 +2791,23 @@ impl AppState {
         let Some(acc) = self.account.clone() else { return };
         let tid = track.id.clone();
         let full_id = track.full_id();
+        let is_cur = self.current_track.as_ref().map(|t| t.id == tid).unwrap_or(false);
+        let played_secs = if is_cur {
+            Some(self.audio.snapshot().position_ms as f64 / 1000.0)
+        } else {
+            None
+        };
+        if self.wave_is_active_context {
+            self.record_recent_wave_track(&track);
+            self.send_wave_feedback_now("dislike", &track, played_secs, None);
+        }
         self.wave_tracks.retain(|t| t.id != tid);
         self.liked_ids.remove(&tid);
         self.liked_tracks.retain(|t| t.id != tid);
-        let is_cur = self.current_track.as_ref().map(|t| t.id == tid).unwrap_or(false);
-        let st = self.active_station.clone();
-        let sid = self.wave_session_id.clone();
-        let bid = self.wave_batch_id.clone();
         let tx = self.tx.clone();
         let hwnd = self.hwnd as usize;
         thread::spawn(move || {
             let _ = client.dislike_track(acc.uid, &full_id);
-            if let Some(ref s) = sid {
-                client.send_wave_session_feedback(s, bid.as_deref(), "dislike", Some(&full_id), None);
-            } else {
-                client.send_station_feedback(&st, bid.as_deref(), "dislike", Some(&full_id), None);
-            }
             let _ = tx.send(WorkerEvent::Toast("Трек скрыт из рекомендаций".into()));
             unsafe { PostMessageW(hwnd as HWND, WM_APP_EVENT, 0, 0) };
         });
@@ -2651,11 +2875,6 @@ impl AppState {
                 .get(id)
                 .map(|d| d.tracks.clone())
                 .unwrap_or_default(),
-            ActiveView::TrackRadio { track_id, .. } => self
-                .radio_tracks
-                .get(track_id)
-                .cloned()
-                .unwrap_or_default(),
             ActiveView::SimilarTracks { track_id, .. } => self
                 .similar_tracks_map
                 .get(track_id)
@@ -2690,6 +2909,7 @@ impl AppState {
         if tracks.is_empty() || index >= tracks.len() {
             return;
         }
+        self.wave_is_active_context = matches!(self.active_view, ActiveView::Home);
         self.queue = tracks;
         self.queue_index = index;
         self.start_current_queue_track();
@@ -2699,6 +2919,17 @@ impl AppState {
         if queue.is_empty() || index >= queue.len() {
             return;
         }
+        self.wave_is_active_context = false;
+        self.queue = queue;
+        self.queue_index = index;
+        self.start_current_queue_track();
+    }
+
+    fn play_wave_tracks(&mut self, queue: Vec<Track>, index: usize) {
+        if queue.is_empty() || index >= queue.len() {
+            return;
+        }
+        self.wave_is_active_context = true;
         self.queue = queue;
         self.queue_index = index;
         self.start_current_queue_track();
@@ -2832,15 +3063,11 @@ impl AppState {
         let cover_url = track.cover_url("200x200");
         let cover_client = client.clone();
 
-        if self.active_view == ActiveView::Home {
-            if !self.wave_recent_ids.contains(&track.id) {
-                if self.wave_recent_ids.len() >= 40 {
-                    self.wave_recent_ids.pop_front();
-                }
-                self.wave_recent_ids.push_back(track.id.clone());
-            }
-            if self.queue_index + 3 >= self.queue.len() {
-                self.fetch_wave(true, false);
+        if self.wave_is_active_context {
+            self.record_recent_wave_track(&track);
+            self.send_wave_feedback_now("trackStarted", &track, None, None);
+            if self.queue_index + 2 >= self.queue.len() {
+                self.fetch_wave(true, false, None);
             }
         }
 
@@ -2859,10 +3086,6 @@ impl AppState {
         }
         self.preloading_track_id = None;
 
-        let st = self.active_station.clone();
-        let sid = self.wave_session_id.clone();
-        let bid = self.wave_batch_id.clone();
-        let send_fb = self.active_view == ActiveView::Home;
         let uncensored_mode = self.config.uncensored_mode;
         let auto_ext_fallback = self.config.auto_external_fallback;
         let track_clone = track.clone();
@@ -2915,26 +3138,6 @@ impl AppState {
                     let _ = tx.send(ev);
                     unsafe { PostMessageW(hwnd as HWND, WM_APP_EVENT, 0, 0) };
                     return;
-                }
-
-                if send_fb {
-                    if let Some(ref s) = sid {
-                        client.send_wave_session_feedback(
-                            s,
-                            bid.as_deref(),
-                            "trackStarted",
-                            Some(&track_clone.full_id()),
-                            None,
-                        );
-                    } else {
-                        client.send_station_feedback(
-                            &st,
-                            bid.as_deref(),
-                            "trackStarted",
-                            Some(&track_clone.full_id()),
-                            None,
-                        );
-                    }
                 }
 
                 // 1. User-bound local uncensored override (always active when uncensored_mode is ON, or manually attached)
@@ -3072,26 +3275,6 @@ impl AppState {
                 let _ = tx.send(ev);
                 unsafe { PostMessageW(hwnd as HWND, WM_APP_EVENT, 0, 0) };
             });
-        } else if send_fb {
-            thread::spawn(move || {
-                if let Some(ref s) = sid {
-                    client.send_wave_session_feedback(
-                        s,
-                        bid.as_deref(),
-                        "trackStarted",
-                        Some(&track_clone.full_id()),
-                        None,
-                    );
-                } else {
-                    client.send_station_feedback(
-                        &st,
-                        bid.as_deref(),
-                        "trackStarted",
-                        Some(&track_clone.full_id()),
-                        None,
-                    );
-                }
-            });
         }
 
         if let Some(url) = cover_url {
@@ -3222,34 +3405,22 @@ impl AppState {
     }
 
     fn play_next(&mut self, auto_finished: bool) {
-        // Report real `trackFinished` / `skip` feedback to Yandex's 2026 Wave Session API!
-        if self.active_view == ActiveView::Home {
-            if let (Some(client), Some(cur)) = (self.client.clone(), self.current_track.clone()) {
-                let played_secs = self.audio.snapshot().position_ms as f64 / 1000.0;
-                let kind = if auto_finished { "trackFinished" } else { "skip" };
-                let full_id = cur.full_id();
-                let st = self.active_station.clone();
-                let sid = self.wave_session_id.clone();
-                let bid = self.wave_batch_id.clone();
-                thread::spawn(move || {
-                    if let Some(ref s) = sid {
-                        client.send_wave_session_feedback(
-                            s,
-                            bid.as_deref(),
-                            kind,
-                            Some(&full_id),
-                            Some(played_secs),
-                        );
-                    } else {
-                        client.send_station_feedback(
-                            &st,
-                            bid.as_deref(),
-                            kind,
-                            Some(&full_id),
-                            Some(played_secs),
-                        );
-                    }
-                });
+        // Report real `trackFinished` / `skip` feedback with exact per-track `batchId` and `trackLengthSeconds`!
+        if self.wave_is_active_context {
+            if let Some(cur) = self.current_track.clone() {
+                let snap = self.audio.snapshot();
+                let played_secs = snap.position_ms as f64 / 1000.0;
+                let track_len_secs = (snap.duration_ms.max(cur.duration_ms) as f64) / 1000.0;
+                if auto_finished {
+                    self.send_wave_feedback_now(
+                        "trackFinished",
+                        &cur,
+                        Some(played_secs),
+                        Some(track_len_secs),
+                    );
+                } else {
+                    self.send_wave_feedback_now("skip", &cur, Some(played_secs), None);
+                }
             }
         }
         if auto_finished && self.sleep_timer == SleepTimerMode::EndOfTrack {
@@ -3276,15 +3447,14 @@ impl AppState {
             self.queue_index += 1;
         } else if self.repeat_mode == RepeatMode::All {
             self.queue_index = 0;
+        } else if self.wave_is_active_context {
+            // Reached end of current batch -> pull next adaptive batch immediately and auto-advance!
+            self.fetch_wave(true, true, None);
+            return;
         } else if self.active_view == ActiveView::Home {
-            // Seamlessly continue Моя волна after a single/album played from the Wave wheel
+            // Seamlessly continue into a live Wave after a single/album played from the Wave wheel
             if let Some(cur) = self.current_track.clone() {
-                let name = if self.active_station_name.is_empty() {
-                    cur.title.clone()
-                } else {
-                    self.active_station_name.clone()
-                };
-                self.start_custom_station_wave(format!("track:{}", cur.id), name);
+                self.start_track_radio(cur);
             }
             return;
         } else {
@@ -3485,11 +3655,6 @@ impl AppState {
                     self.loading_view = false;
                     trim_working_set();
                 }
-                WorkerEvent::TrackRadioLoaded { track_id, tracks } => {
-                    self.radio_tracks.insert(track_id, tracks);
-                    self.loading_view = false;
-                    trim_working_set();
-                }
                 WorkerEvent::SimilarTracksLoaded { track_id, tracks } => {
                     self.similar_tracks_map.insert(track_id, tracks);
                     self.loading_view = false;
@@ -3631,51 +3796,81 @@ impl AppState {
                         self.navigate_to(ActiveView::LocalPlaylist { id }, true);
                     }
                 }
+                WorkerEvent::WaveLastSynced(model) => {
+                    if let Some(seeds) = model.seeds.filter(|s| !s.is_empty()) {
+                        let (base, settings, reshuffle) = WaveSettings::from_seeds(&seeds);
+                        self.active_station = base.clone();
+                        self.wave_settings = settings;
+                        self.wave_reshuffle = reshuffle;
+                        self.active_wheel_key = Some(base.clone());
+                        if let Some(wname) = model.name.filter(|s| !s.trim().is_empty()) {
+                            self.wave_display_title = wname.clone();
+                            self.active_station_name = if base == "user:onyourwave" {
+                                "Моя волна".to_string()
+                            } else {
+                                wname
+                            };
+                        } else if base == "user:onyourwave" {
+                            self.active_station_name = "Моя волна".to_string();
+                            self.wave_display_title = "Моя волна".to_string();
+                        }
+                    }
+                    self.fetch_wave(false, false, None);
+                }
                 WorkerEvent::WaveLoaded {
+                    request_id,
                     station,
-                    session_id,
-                    tracks,
-                    batch_id,
+                    response,
                     append,
                     auto_play,
                 } => {
-                    if station == self.active_station {
+                    if request_id == self.wave_request_id && station == self.active_station {
                         self.wave_loading_more = false;
                         self.loading_view = false;
                         self.status_msg = None;
-                        if session_id.is_some() || !append {
-                            self.wave_session_id = session_id;
-                        }
-                        self.wave_batch_id = batch_id;
-                        if append {
-                            for t in tracks {
-                                if !self.wave_tracks.iter().any(|x| x.id == t.id) {
-                                    self.wave_tracks.push(t);
+                        if !append {
+                            self.wave_session_id = response.session_id;
+                            self.wave_track_batches.clear();
+                            if let Some(wname) = response.wave_name.filter(|s| !s.trim().is_empty()) {
+                                self.wave_display_title = wname.clone();
+                                if station != "user:onyourwave" {
+                                    self.active_station_name = wname;
                                 }
                             }
-                            if self.active_view == ActiveView::Home {
-                                for t in &self.wave_tracks {
-                                    if !self.queue.iter().any(|x| x.id == t.id) {
-                                        self.queue.push(t.clone());
-                                    }
+                        } else if response.session_id.is_some() {
+                            self.wave_session_id = response.session_id;
+                        }
+                        self.wave_batch_id = response.batch_id.clone();
+                        self.wave_terminated = response.terminated;
+                        if let Some(ref bid) = response.batch_id {
+                            for t in &response.tracks {
+                                self.wave_track_batches.insert(t.id.clone(), bid.clone());
+                            }
+                        }
+                        if append {
+                            let prev_q_len = self.queue.len();
+                            for t in response.tracks {
+                                if !self.wave_tracks.iter().any(|x| x.id == t.id) {
+                                    self.wave_tracks.push(t.clone());
                                 }
+                                if self.wave_is_active_context
+                                    && !self.queue.iter().any(|x| x.id == t.id)
+                                {
+                                    self.queue.push(t);
+                                }
+                            }
+                            if auto_play
+                                && self.wave_is_active_context
+                                && self.queue.len() > prev_q_len
+                            {
+                                self.queue_index = prev_q_len;
+                                self.start_current_queue_track();
                             }
                         } else {
-                            // Partition so tracks not recently played always appear first!
-                            let mut fresh: Vec<Track> = Vec::with_capacity(tracks.len());
-                            let mut seen_recently: Vec<Track> = Vec::new();
-                            for t in tracks {
-                                if self.wave_recent_ids.contains(&t.id) {
-                                    seen_recently.push(t);
-                                } else {
-                                    fresh.push(t);
-                                }
-                            }
-                            fresh.extend(seen_recently);
-                            self.wave_tracks = fresh;
+                            self.wave_tracks = response.tracks;
                             if auto_play && !self.wave_tracks.is_empty() {
                                 let q = self.wave_tracks.clone();
-                                self.play_direct(q, 0);
+                                self.play_wave_tracks(q, 0);
                             }
                         }
                         trim_working_set();
@@ -4928,27 +5123,40 @@ impl AppState {
             255,
         );
 
-        // 2. Massive Official-Scale "Моя волна" Typography (122px on wide / 92px on compact)
-        let station_label = if !self.active_station_name.is_empty() {
+        // 2. Massive Official-Scale "Моя волна" Typography (auto-scaled for longer Artist/Track wave names)
+        let station_label = if self.active_station == "user:onyourwave" {
+            "Моя волна"
+        } else if !self.wave_display_title.is_empty() {
+            self.wave_display_title.as_str()
+        } else if !self.active_station_name.is_empty() {
             self.active_station_name.as_str()
         } else {
             "Моя волна"
         };
-        let hero_font = if wide_stage {
+        let label_chars = station_label.chars().count();
+        let hero_font = if label_chars > 18 {
+            self.gdi.font_h1
+        } else if label_chars > 12 {
+            self.gdi.font_hero
+        } else if wide_stage {
             self.gdi.font_mega_xl
         } else if stage_w >= 560 {
             self.gdi.font_mega
         } else {
             self.gdi.font_hero
         };
-        let title_h = if wide_stage {
+        let title_h = if label_chars > 18 {
+            54
+        } else if label_chars > 12 {
+            68
+        } else if wide_stage {
             138
         } else if stage_w >= 560 {
             104
         } else {
             64
         };
-        let title_y = stage_cy - (132.0 * scale.min(1.32)) as i32;
+        let title_y = stage_cy - (132.0 * scale.min(1.32)) as i32 + if label_chars > 12 { 28 } else { 0 };
         draw_text(
             hdc,
             station_label,
@@ -4960,15 +5168,33 @@ impl AppState {
 
         // 3. Large Floating Track Cover (108–142 px) + Clean Timestamp Pill
         let snap = self.audio.snapshot();
-        let display_track = self
-            .current_track
-            .clone()
-            .or_else(|| self.wave_tracks.first().cloned());
-        let dur = snap
-            .duration_ms
-            .max(display_track.as_ref().map(|t| t.duration_ms).unwrap_or(0));
-        let prog = if dur > 0 && self.current_track.is_some() {
-            (snap.position_ms as f32 / dur as f32).clamp(0.0, 1.0)
+        let non_wave_wheel_playing = !self.wave_is_active_context
+            && (snap.is_playing || snap.is_paused)
+            && self
+                .active_wheel_key
+                .as_deref()
+                .map(|k| k.starts_with("album:") || k.starts_with("pl:") || k == "likes")
+                .unwrap_or(false);
+        let stage_shows_current = self.wave_is_active_context || non_wave_wheel_playing;
+        let display_track = if stage_shows_current {
+            self.current_track
+                .clone()
+                .or_else(|| self.wave_tracks.first().cloned())
+        } else {
+            self.wave_tracks
+                .first()
+                .cloned()
+                .or_else(|| self.current_track.clone())
+        };
+        let dur = if stage_shows_current {
+            snap.duration_ms
+                .max(display_track.as_ref().map(|t| t.duration_ms).unwrap_or(0))
+        } else {
+            display_track.as_ref().map(|t| t.duration_ms).unwrap_or(0)
+        };
+        let pos_ms_disp = if stage_shows_current { snap.position_ms } else { 0 };
+        let prog = if dur > 0 && stage_shows_current && self.current_track.is_some() {
+            (pos_ms_disp as f32 / dur as f32).clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -4976,7 +5202,7 @@ impl AppState {
         let cov_sz = (108.0 * scale.min(1.34)).round() as i32;
         let cov_y = stage_cy + (12.0 * scale.min(1.25)) as i32;
         let cov_r = RECT::new(stage_cx - cov_sz / 2, cov_y, stage_cx + cov_sz / 2, cov_y + cov_sz);
-        if !self.player_cover_bmp.is_null() && self.current_track.is_some() {
+        if stage_shows_current && !self.player_cover_bmp.is_null() && self.current_track.is_some() {
             alpha_blit(
                 hdc,
                 cov_r.left,
@@ -5020,7 +5246,7 @@ impl AppState {
         draw_round_rect(hdc, time_pill, 11, rgb(14, 14, 16), None);
         draw_text(
             hdc,
-            &format!("{} / {}", format_ms(snap.position_ms), format_ms(dur)),
+            &format!("{} / {}", format_ms(pos_ms_disp), format_ms(dur)),
             time_pill,
             self.gdi.font_small,
             C_TEXT,
@@ -5167,10 +5393,11 @@ impl AppState {
             play_rad,
             if play_r.contains(self.mouse_x, self.mouse_y) { pal.accent_hov } else { pal.accent },
         );
+        let wave_playing_now = snap.is_playing && stage_shows_current;
         self.icons.draw(
             hdc,
-            if snap.is_playing { IconKind::Pause } else { IconKind::Play },
-            if snap.is_playing { stage_cx } else { stage_cx + 3 },
+            if wave_playing_now { IconKind::Pause } else { IconKind::Play },
+            if wave_playing_now { stage_cx } else { stage_cx + 3 },
             tr_cy,
             if wide_stage { 31 } else { 26 },
             pal.black,
@@ -5187,21 +5414,81 @@ impl AppState {
         self.hits.push(HitZone { rect: play_r, action: Action::PlayOrToggleWave, hand: true });
         self.hits.push(HitZone { rect: next_r, action: Action::PlayerNext, hand: true });
 
-        // 6. Contextual Wave Caption + Larger Action Pills (Настроить · Встряхнуть · EQ · Текст)
-        let cap_y = tr_cy + play_rad + (22.0 * scale.min(1.2)) as i32;
+        // 6. Contextual Wave Caption + Official Reset Chip (`× Сбросить`) + Action Pills
+        let cap_y = tr_cy + play_rad + (20.0 * scale.min(1.2)) as i32;
+        let is_customized = self.wave_is_customized();
         let caption = if self.active_station == "user:onyourwave" {
-            self.wave_settings.summary_text()
+            if self.wave_reshuffle {
+                if !self.wave_display_title.is_empty() && self.wave_display_title != "Моя волна" {
+                    self.wave_display_title.clone()
+                } else {
+                    "Встряхнуть Мою волну".to_string()
+                }
+            } else {
+                self.wave_settings.summary_text()
+            }
+        } else if self.wave_reshuffle {
+            "Волна встряхнута · свежий поток".to_string()
+        } else if self.active_station.starts_with("artist:") {
+            "Волна по артисту · адаптивный поток".to_string()
+        } else if self.active_station.starts_with("track:") {
+            "Волна по треку · адаптивный поток".to_string()
         } else {
-            format!("Поток «{}» · бесконечные рекомендации", station_label)
+            "Адаптивный поток · бесконечная волна".to_string()
         };
-        draw_text(
-            hdc,
-            &caption,
-            RECT::new(stage_l + 16, cap_y, stage_r - 16, cap_y + 28),
-            if wide_stage { self.gdi.font_h2 } else { self.gdi.font_nav_bold },
-            pal.text,
-            DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-        );
+        if is_customized {
+            let reset_w = 104;
+            let cap_font = if wide_stage { self.gdi.font_h2 } else { self.gdi.font_nav_bold };
+            let cap_text_w = ((caption.chars().count() as i32) * if wide_stage { 10 } else { 8 })
+                .clamp(140, (stage_w - reset_w - 42).max(140));
+            let total_cap_w = cap_text_w + 10 + reset_w;
+            let cap_l = stage_cx - total_cap_w / 2;
+            draw_text(
+                hdc,
+                &caption,
+                RECT::new(cap_l, cap_y, cap_l + cap_text_w, cap_y + 28),
+                cap_font,
+                pal.text,
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            let reset_r = RECT::new(cap_l + cap_text_w + 10, cap_y + 1, cap_l + cap_text_w + 10 + reset_w, cap_y + 27);
+            let hov_res = reset_r.contains(self.mouse_x, self.mouse_y);
+            draw_round_rect(
+                hdc,
+                reset_r,
+                13,
+                if pal.is_light {
+                    if hov_res { pal.card_hov } else { pal.card }
+                } else if hov_res {
+                    rgb(54, 54, 62)
+                } else {
+                    rgb(32, 32, 38)
+                },
+                Some(if hov_res { pal.accent } else { pal.border }),
+            );
+            draw_text(
+                hdc,
+                "× Сбросить",
+                reset_r,
+                self.gdi.font_small,
+                if hov_res { pal.accent } else { pal.muted },
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+            self.hits.push(HitZone {
+                rect: reset_r,
+                action: Action::ResetToMyWave,
+                hand: true,
+            });
+        } else {
+            draw_text(
+                hdc,
+                &caption,
+                RECT::new(stage_l + 16, cap_y, stage_r - 16, cap_y + 28),
+                if wide_stage { self.gdi.font_h2 } else { self.gdi.font_nav_bold },
+                pal.text,
+                DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
 
         let pills_y = cap_y + if wide_stage { 40 } else { 34 };
         let eq_lbl = if self.config.reverb_enabled {
@@ -5215,8 +5502,8 @@ impl AppState {
             || self.config.reverb_enabled
             || (self.config.playback_speed - 1.0).abs() > 0.02;
         let pill_defs: [(IconKind, &str, bool, Action); 5] = [
-            (IconKind::Settings, "Настроить", false, Action::OpenWaveSettings),
-            (IconKind::Sparkles, "Встряхнуть", false, Action::ShakeWave),
+            (IconKind::Settings, "Настроить", self.wave_settings.is_custom(), Action::OpenWaveSettings),
+            (IconKind::Sparkles, "Встряхнуть", self.wave_reshuffle, Action::ShakeWave),
             (IconKind::Queue, "Очередь", self.right_drawer == RightDrawer::Queue, Action::PlayerToggleQueue),
             (IconKind::Lyrics, "Текст", self.right_drawer == RightDrawer::Lyrics, Action::PlayerToggleLyrics),
             (IconKind::Eq, eq_lbl, eq_on, Action::OpenEqModal),
@@ -7318,7 +7605,9 @@ impl AppState {
                     (172, 48, 168),
                     None,
                     None,
-                    None,
+                    self.account
+                        .as_ref()
+                        .map(|a| (format!("playlist:{}_3", a.uid), "Волна: Мне нравится".to_string())),
                     true,
                 ),
                 ActiveView::Chart => (
@@ -7405,19 +7694,6 @@ impl AppState {
                         true,
                     )
                 }
-                ActiveView::TrackRadio { title, .. } => (
-                    "ВОЛНА ПО ТРЕКУ",
-                    title.clone(),
-                    format!("{} похожих треков", tracks.len()),
-                    tracks.first().and_then(|t| t.cover_url("200x200")),
-                    false,
-                    None,
-                    (255, 198, 24),
-                    None,
-                    None,
-                    None,
-                    false,
-                ),
                 ActiveView::LocalPlaylist { id } => {
                     let lpl = self.config.custom_playlists.iter().find(|p| &p.id == id);
                     let title = lpl.map(|p| p.title.clone()).unwrap_or_else(|| "Локальный плейлист".into());
@@ -10772,48 +11048,10 @@ impl AppState {
                 self.fetch_playlist_tracks(uid, kind, true, true);
             }
             Action::WavePlayArtist(id, name) => {
-                self.active_wheel_key = Some(format!("artist:{id}"));
-                self.active_station = format!("artist:{id}");
-                self.active_station_name = name.clone();
-                if let Some(info) = self.artist_briefs.get(&id).cloned() {
-                    let mut primary: Vec<Track> = Vec::new();
-                    let mut feat: Vec<Track> = Vec::new();
-                    let mut other: Vec<Track> = Vec::new();
-                    for tr in info.popular_tracks {
-                        if tr.artist_id.as_deref() == Some(id.as_str()) {
-                            primary.push(tr);
-                        } else if tr.artist_list.iter().any(|(aid, _)| aid == &id)
-                            || tr.artists.to_lowercase().contains(&name.to_lowercase())
-                        {
-                            feat.push(tr);
-                        } else {
-                            other.push(tr);
-                        }
-                    }
-                    primary.extend(feat);
-                    primary.extend(other);
-                    if !primary.is_empty() {
-                        self.play_direct(primary, 0);
-                        return;
-                    }
-                }
-                self.show_toast(format!("Включаем треки «{name}» в Моей волне..."));
-                self.fetch_artist_brief(id, true);
+                self.start_artist_wave(id, name);
             }
             Action::ResetToMyWave => {
-                if let Some(cur) = self.current_track.as_ref() {
-                    if !self.wave_recent_ids.contains(&cur.id) {
-                        if self.wave_recent_ids.len() >= 40 {
-                            self.wave_recent_ids.pop_front();
-                        }
-                        self.wave_recent_ids.push_back(cur.id.clone());
-                    }
-                }
-                self.active_wheel_key = Some("user:onyourwave".into());
-                self.active_station = "user:onyourwave".into();
-                self.active_station_name = "Моя волна".into();
-                self.show_toast("Включаем Мою волну...".into());
-                self.fetch_wave(false, true);
+                self.reset_to_my_wave();
             }
             Action::ToggleWaveVolPopover => {
                 self.wave_vol_open = !self.wave_vol_open;
@@ -10909,16 +11147,27 @@ impl AppState {
             }
             Action::PlayOrToggleWave => {
                 let snap = self.audio.snapshot();
-                if snap.is_playing || snap.is_paused {
-                    self.audio.toggle_pause();
-                    self.sync_discord_presence(true);
-                } else if self.current_track.is_some() && !self.queue.is_empty() {
-                    self.start_current_queue_track();
+                let non_wave_wheel = !self.wave_is_active_context
+                    && (snap.is_playing || snap.is_paused)
+                    && self
+                        .active_wheel_key
+                        .as_deref()
+                        .map(|k| k.starts_with("album:") || k.starts_with("pl:") || k == "likes")
+                        .unwrap_or(false);
+                if self.wave_is_active_context || non_wave_wheel {
+                    if snap.is_playing || snap.is_paused {
+                        self.audio.toggle_pause();
+                        self.sync_discord_presence(true);
+                    } else if !self.queue.is_empty() {
+                        self.start_current_queue_track();
+                    } else {
+                        self.fetch_wave(false, true, None);
+                    }
                 } else if !self.wave_tracks.is_empty() {
                     let q = self.wave_tracks.clone();
-                    self.play_direct(q, 0);
+                    self.play_wave_tracks(q, 0);
                 } else {
-                    self.fetch_wave(false, true);
+                    self.fetch_wave(false, true, None);
                 }
             }
             Action::OpenWaveSettings => {
@@ -10930,14 +11179,18 @@ impl AppState {
             Action::ShakeWave => self.shake_wave(),
             Action::SelectStation(st) => {
                 self.active_station = st.to_string();
-                self.active_station_name = WAVE_STATIONS
+                self.active_wheel_key = Some(st.to_string());
+                self.wave_reshuffle = false;
+                let st_label = WAVE_STATIONS
                     .iter()
                     .find(|(id, _)| *id == st)
                     .map(|(_, l)| (*l).to_string())
                     .unwrap_or_else(|| "Моя волна".to_string());
+                self.active_station_name = st_label.clone();
+                self.wave_display_title = st_label;
                 if self.active_view != ActiveView::Home && matches!(self.modal, ActiveModal::None) {
                     self.navigate_to(ActiveView::Home, true);
-                    self.fetch_wave(false, true);
+                    self.fetch_wave(false, true, None);
                 } else {
                     self.invalidate();
                 }
@@ -10957,6 +11210,8 @@ impl AppState {
             Action::ResetWaveSettings => {
                 self.active_station = "user:onyourwave".to_string();
                 self.active_station_name = "Моя волна".to_string();
+                self.wave_display_title = "Моя волна".to_string();
+                self.wave_reshuffle = false;
                 self.wave_draft = WaveSettings::default();
                 self.invalidate();
             }
@@ -11450,7 +11705,7 @@ impl AppState {
                     self.start_current_queue_track();
                 } else if !self.wave_tracks.is_empty() {
                     let q = self.wave_tracks.clone();
-                    self.play_direct(q, 0);
+                    self.play_wave_tracks(q, 0);
                 }
                 self.invalidate();
             }
@@ -11554,6 +11809,14 @@ impl AppState {
                 self.current_track = None;
                 self.queue.clear();
                 self.wave_tracks.clear();
+                self.wave_is_active_context = false;
+                self.wave_session_id = None;
+                self.wave_batch_id = None;
+                self.wave_track_batches.clear();
+                self.wave_pending_feedbacks.clear();
+                self.wave_terminated = false;
+                self.wave_reshuffle = false;
+                self.wave_display_title = "Моя волна".to_string();
                 self.liked_tracks.clear();
                 self.liked_ids.clear();
                 self.playlists.clear();

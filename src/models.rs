@@ -477,6 +477,20 @@ pub struct RawPlaylistTrackItem {
     pub track: Option<RawTrack>,
 }
 
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct WaveModel {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub station_id: Option<String>,
+    #[serde(default)]
+    pub seeds: Option<Vec<String>>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RotorTracksResult {
@@ -484,6 +498,10 @@ pub struct RotorTracksResult {
     pub radio_session_id: Option<String>,
     pub batch_id: Option<String>,
     pub sequence: Option<Vec<RotorSequenceItem>>,
+    #[serde(default)]
+    pub wave: Option<WaveModel>,
+    #[serde(default)]
+    pub terminated: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]

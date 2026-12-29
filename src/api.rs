@@ -8,7 +8,7 @@ use crate::models::{
     ApiEnvelope, ArtistBriefInfo, ArtistSummary, ChartTrackEntry, DownloadInfoItem,
     DownloadSignJson, HomeFeed, LandingPlaylistCard, LikesLibraryEnvelope, PlaylistSummary,
     RawPlaylist, RawTrack, RecentContextItem, RecentContextTarget, RotorTracksResult,
-    SearchAllResult, StationSummary, Track,
+    SearchAllResult, StationSummary, Track, WaveModel,
 };
 use md5::{Digest, Md5};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -16,6 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const API_BASE: &str = "https://api.music.yandex.net";
 const SIGN_SALT: &str = "XGRlBW9FXlekgbPrRHuSiA";
 const LYRICS_SIGN_KEY: &[u8] = b"p93jhgh689SBReK6ghtw62";
+pub const WAVE_FEEDBACK_FROM: &str = "desktop_win-home-my_vibe-default";
 pub const OAUTH_URL: &str = "https://oauth.yandex.ru/authorize?response_type=token&client_id=23cabbbdc6cd418abb4b39c32c41195d";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +38,10 @@ impl Default for WaveSettings {
 
 impl WaveSettings {
     pub fn build_seeds(&self, base_station: &str) -> Vec<String> {
+        self.build_seeds_with_reshuffle(base_station, false)
+    }
+
+    pub fn build_seeds_with_reshuffle(&self, base_station: &str, reshuffle: bool) -> Vec<String> {
         let mut seeds = vec![base_station.to_string()];
         if self.diversity != "default" {
             seeds.push(format!("settingDiversity:{}", self.diversity));
@@ -47,7 +52,54 @@ impl WaveSettings {
         if self.language != "any" {
             seeds.push(format!("settingLanguage:{}", self.language));
         }
+        if reshuffle && !seeds.iter().any(|s| s == "diversity:reshuffle") {
+            seeds.push("diversity:reshuffle".to_string());
+        }
         seeds
+    }
+
+    pub fn is_custom(&self) -> bool {
+        self.mood_energy != "all" || self.diversity != "default" || self.language != "any"
+    }
+
+    /// Parses official `GET /rotor/wave/last` seeds back into `(base_station, WaveSettings, reshuffle)`.
+    pub fn from_seeds(seeds: &[String]) -> (String, Self, bool) {
+        let mut base = String::new();
+        let mut s = Self::default();
+        let mut reshuffle = false;
+        for seed in seeds {
+            if seed == "diversity:reshuffle" {
+                reshuffle = true;
+            } else if let Some(v) = seed.strip_prefix("settingDiversity:") {
+                s.diversity = match v {
+                    "favorite" => "favorite",
+                    "discover" => "discover",
+                    "popular" => "popular",
+                    _ => "default",
+                };
+            } else if let Some(v) = seed.strip_prefix("settingMoodEnergy:") {
+                s.mood_energy = match v {
+                    "active" => "active",
+                    "fun" => "fun",
+                    "calm" => "calm",
+                    "sad" => "sad",
+                    _ => "all",
+                };
+            } else if let Some(v) = seed.strip_prefix("settingLanguage:") {
+                s.language = match v {
+                    "russian" => "russian",
+                    "not-russian" => "not-russian",
+                    "without-words" => "without-words",
+                    _ => "any",
+                };
+            } else if base.is_empty() && !seed.is_empty() {
+                base = seed.clone();
+            }
+        }
+        if base.is_empty() {
+            base = "user:onyourwave".to_string();
+        }
+        (base, s, reshuffle)
     }
 
     pub fn summary_text(&self) -> String {
@@ -77,6 +129,106 @@ impl WaveSettings {
             parts.join(" · ")
         }
     }
+}
+
+/// Official 2026 Yandex Music Rotor feedback event (matches `eS` builder in official desktop `layout` chunk).
+#[derive(Debug, Clone)]
+pub struct WaveSessionFeedback {
+    pub kind: String,
+    pub timestamp: String,
+    pub batch_id: Option<String>,
+    pub track_full_id: Option<String>,
+    pub total_played_secs: Option<f64>,
+    pub track_length_secs: Option<f64>,
+}
+
+impl WaveSessionFeedback {
+    pub fn radio_started() -> Self {
+        Self {
+            kind: "radioStarted".to_string(),
+            timestamp: utc_iso_timestamp(),
+            batch_id: None,
+            track_full_id: None,
+            total_played_secs: None,
+            track_length_secs: None,
+        }
+    }
+
+    pub fn track_event(
+        kind: &str,
+        batch_id: Option<String>,
+        track_full_id: String,
+        total_played_secs: Option<f64>,
+        track_length_secs: Option<f64>,
+    ) -> Self {
+        Self {
+            kind: kind.to_string(),
+            timestamp: utc_iso_timestamp(),
+            batch_id,
+            track_full_id: Some(track_full_id),
+            total_played_secs,
+            track_length_secs,
+        }
+    }
+
+    pub fn to_json_value(&self) -> serde_json::Value {
+        let mut event = serde_json::Map::new();
+        event.insert(
+            "type".to_string(),
+            serde_json::Value::String(self.kind.clone()),
+        );
+        event.insert(
+            "timestamp".to_string(),
+            serde_json::Value::String(self.timestamp.clone()),
+        );
+        let mut root = serde_json::Map::new();
+        if self.kind == "radioStarted" {
+            event.insert(
+                "from".to_string(),
+                serde_json::Value::String(WAVE_FEEDBACK_FROM.to_string()),
+            );
+        } else {
+            if let Some(ref b) = self.batch_id {
+                if !b.is_empty() {
+                    root.insert("batchId".to_string(), serde_json::Value::String(b.clone()));
+                }
+            }
+            if let Some(ref tid) = self.track_full_id {
+                if !tid.is_empty() {
+                    event.insert("trackId".to_string(), serde_json::Value::String(tid.clone()));
+                }
+            }
+            if let Some(secs) = self.total_played_secs {
+                let s = (secs.max(0.0) * 1000.0).round() / 1000.0;
+                event.insert("totalPlayedSeconds".to_string(), serde_json::json!(s));
+            }
+            if self.kind == "trackFinished" {
+                if let Some(len) = self.track_length_secs {
+                    let l = (len.max(0.0) * 1000.0).round() / 1000.0;
+                    event.insert("trackLengthSeconds".to_string(), serde_json::json!(l));
+                }
+            }
+        }
+        root.insert("event".to_string(), serde_json::Value::Object(event));
+        root.insert(
+            "from".to_string(),
+            serde_json::Value::String(WAVE_FEEDBACK_FROM.to_string()),
+        );
+        serde_json::Value::Object(root)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct WaveSessionResponse {
+    pub session_id: Option<String>,
+    pub batch_id: Option<String>,
+    pub tracks: Vec<Track>,
+    pub wave_name: Option<String>,
+    #[allow(dead_code)]
+    pub wave_station_id: Option<String>,
+    #[allow(dead_code)]
+    pub wave_seeds: Vec<String>,
+    pub terminated: bool,
 }
 
 fn utc_iso_timestamp() -> String {
@@ -996,27 +1148,73 @@ impl YandexMusicClient {
         })
     }
 
+    /// Fetches the user's last active cloud wave (`GET /rotor/wave/last`).
+    pub fn wave_last(&self) -> Result<WaveModel, String> {
+        let url = format!("{API_BASE}/rotor/wave/last");
+        self.get_envelope(&url)
+    }
+
+    /// Resets the user's cloud wave back to default My Wave (`POST /rotor/wave/last/reset`).
+    pub fn wave_last_reset(&self) -> Result<(), String> {
+        let url = format!("{API_BASE}/rotor/wave/last/reset");
+        let resp = self.http.post_json(&url, "{}")?;
+        if resp.status < 200 || resp.status >= 300 {
+            return Err(format!("wave/last/reset HTTP {}", resp.status));
+        }
+        Ok(())
+    }
+
     /// Official 2026 Yandex Music Wave Session API (`POST /rotor/session/new`).
-    /// Creates a fresh personalized `radioSessionId` with the exact active seeds (station + diversity + mood + language),
-    /// sends `radioStarted` feedback, and fetches an initial 2-batch (~10 tracks) queue so My Wave never repeats stale v1 cache.
+    /// - Passes `queue` (recently played `trackId:albumId` strings) so the backend never repeats recent tracks.
+    /// - Passes `trackToStartFrom` when starting an Artist/Track wave so the target track plays first.
+    /// - Sends `radioStarted` feedback (without `batchId`/`trackId`, matching official desktop `eS`).
+    /// - Does NOT eagerly prefetch batch 2, preserving exact per-track `batchId` and letting live skips/likes steer batch 2.
     pub fn wave_session_new(
         &self,
         seeds: &[String],
-    ) -> Result<(Option<String>, Vec<Track>, Option<String>), String> {
-        let payload = serde_json::json!({
-            "seeds": seeds,
-            "includeTracksInResponse": true,
-            "includeWaveModel": true,
-            "interactive": true
-        });
+        recent_queue: &[String],
+        track_to_start_from: Option<&str>,
+        allow_explicit: bool,
+    ) -> Result<WaveSessionResponse, String> {
+        let mut body = serde_json::Map::new();
+        body.insert("seeds".to_string(), serde_json::json!(seeds));
+        body.insert("includeTracksInResponse".to_string(), serde_json::json!(true));
+        body.insert("includeWaveModel".to_string(), serde_json::json!(true));
+        body.insert("interactive".to_string(), serde_json::json!(true));
+        body.insert("allowExplicit".to_string(), serde_json::json!(allow_explicit));
+        if !recent_queue.is_empty() {
+            let tail: Vec<&str> = recent_queue
+                .iter()
+                .rev()
+                .take(25)
+                .rev()
+                .map(|s| s.as_str())
+                .collect();
+            body.insert("queue".to_string(), serde_json::json!(tail));
+        }
+        if let Some(tid) = track_to_start_from.filter(|s| !s.is_empty()) {
+            body.insert(
+                "trackToStartFrom".to_string(),
+                serde_json::Value::String(tid.to_string()),
+            );
+        }
+        let payload = serde_json::Value::Object(body).to_string();
         let resp = self
             .http
-            .post_json(&format!("{API_BASE}/rotor/session/new"), &payload.to_string())?;
+            .post_json(&format!("{API_BASE}/rotor/session/new"), &payload)?;
         if resp.status >= 200 && resp.status < 300 {
             if let Ok(env) = serde_json::from_slice::<ApiEnvelope<RotorTracksResult>>(&resp.body) {
                 if let Some(res) = env.result {
                     let sid = res.radio_session_id;
-                    let mut batch_id = res.batch_id;
+                    let batch_id = res.batch_id;
+                    let terminated = res.terminated.unwrap_or(false);
+                    let wave_name = res.wave.as_ref().and_then(|w| w.name.clone());
+                    let wave_station_id = res.wave.as_ref().and_then(|w| w.station_id.clone());
+                    let wave_seeds = res
+                        .wave
+                        .as_ref()
+                        .and_then(|w| w.seeds.clone())
+                        .unwrap_or_else(|| seeds.to_vec());
                     let mut tracks: Vec<Track> = res
                         .sequence
                         .unwrap_or_default()
@@ -1026,62 +1224,79 @@ impl YandexMusicClient {
                     if let Some(ref session_id) = sid {
                         self.send_wave_session_feedback(
                             session_id,
-                            batch_id.as_deref(),
-                            "radioStarted",
-                            None,
-                            None,
+                            &WaveSessionFeedback::radio_started(),
                         );
-                        if !tracks.is_empty() && tracks.len() < 8 {
-                            let q_ids: Vec<String> = tracks.iter().map(|t| t.full_id()).collect();
-                            if let Ok((more, next_bid)) =
-                                self.wave_session_next_tracks(session_id, &q_ids)
-                            {
-                                for t in more {
-                                    if !tracks.iter().any(|x| x.id == t.id) {
-                                        tracks.push(t);
-                                    }
-                                }
-                                if next_bid.is_some() {
-                                    batch_id = next_bid;
-                                }
-                            }
-                        }
                     }
                     tracks.shrink_to_fit();
                     if !tracks.is_empty() {
-                        return Ok((sid, tracks, batch_id));
+                        return Ok(WaveSessionResponse {
+                            session_id: sid,
+                            batch_id,
+                            tracks,
+                            wave_name,
+                            wave_station_id,
+                            wave_seeds,
+                            terminated,
+                        });
                     }
                 }
             }
         }
-        let base = seeds.first().map(|s| s.as_str()).unwrap_or("user:onyourwave");
+        let base = seeds
+            .first()
+            .map(|s| s.as_str())
+            .unwrap_or("user:onyourwave");
         let (tracks, batch_id) = self.station_tracks(base, None)?;
-        Ok((None, tracks, batch_id))
+        Ok(WaveSessionResponse {
+            session_id: None,
+            batch_id,
+            tracks,
+            wave_name: None,
+            wave_station_id: Some(base.to_string()),
+            wave_seeds: seeds.to_vec(),
+            terminated: false,
+        })
     }
 
     /// Official 2026 Wave Session continuation (`POST /rotor/session/{sid}/tracks`).
+    /// Sends the last 25 `trackId:albumId` entries in `queue` plus all buffered `feedbacks` so the backend adapts batch N+1 in real time.
     pub fn wave_session_next_tracks(
         &self,
         session_id: &str,
         queue_full_ids: &[String],
-    ) -> Result<(Vec<Track>, Option<String>), String> {
+        feedbacks: &[WaveSessionFeedback],
+    ) -> Result<WaveSessionResponse, String> {
         let url = format!("{API_BASE}/rotor/session/{}/tracks", url_encode(session_id));
         let tail: Vec<&str> = queue_full_ids
             .iter()
             .rev()
-            .take(15)
+            .take(25)
             .rev()
             .map(|s| s.as_str())
             .collect();
-        let payload = serde_json::json!({ "queue": tail });
+        let fb_json: Vec<serde_json::Value> = feedbacks.iter().map(|f| f.to_json_value()).collect();
+        let payload = serde_json::json!({
+            "queue": tail,
+            "feedbacks": fb_json,
+        });
         let resp = self.http.post_json(&url, &payload.to_string())?;
         if resp.status < 200 || resp.status >= 300 {
             return Err(format!("session tracks HTTP {}", resp.status));
         }
         let env: ApiEnvelope<RotorTracksResult> =
             serde_json::from_slice(&resp.body).map_err(|e| format!("session tracks JSON: {e}"))?;
-        let res = env.result.ok_or_else(|| "Пустой ответ session/tracks".to_string())?;
+        let res = env
+            .result
+            .ok_or_else(|| "Пустой ответ session/tracks".to_string())?;
         let batch_id = res.batch_id;
+        let terminated = res.terminated.unwrap_or(false);
+        let wave_name = res.wave.as_ref().and_then(|w| w.name.clone());
+        let wave_station_id = res.wave.as_ref().and_then(|w| w.station_id.clone());
+        let wave_seeds = res
+            .wave
+            .as_ref()
+            .and_then(|w| w.seeds.clone())
+            .unwrap_or_default();
         let mut tracks: Vec<Track> = res
             .sequence
             .unwrap_or_default()
@@ -1089,41 +1304,24 @@ impl YandexMusicClient {
             .filter_map(|item| item.track.map(RawTrack::into_track))
             .collect();
         tracks.shrink_to_fit();
-        Ok((tracks, batch_id))
+        Ok(WaveSessionResponse {
+            session_id: Some(session_id.to_string()),
+            batch_id,
+            tracks,
+            wave_name,
+            wave_station_id,
+            wave_seeds,
+            terminated,
+        })
     }
 
-    /// Official 2026 Wave Session feedback (`POST /rotor/session/{sid}/feedback`).
-    pub fn send_wave_session_feedback(
-        &self,
-        session_id: &str,
-        batch_id: Option<&str>,
-        kind: &str,
-        track_full_id: Option<&str>,
-        total_played_secs: Option<f64>,
-    ) {
-        let url = format!("{API_BASE}/rotor/session/{}/feedback", url_encode(session_id));
-        let mut event = serde_json::Map::new();
-        event.insert("type".to_string(), serde_json::Value::String(kind.to_string()));
-        event.insert(
-            "timestamp".to_string(),
-            serde_json::Value::String(utc_iso_timestamp()),
+    /// Official 2026 Wave Session feedback (`POST /rotor/session/{sid}/feedback/`).
+    pub fn send_wave_session_feedback(&self, session_id: &str, fb: &WaveSessionFeedback) {
+        let url = format!(
+            "{API_BASE}/rotor/session/{}/feedback/",
+            url_encode(session_id)
         );
-        if let Some(tid) = track_full_id {
-            event.insert("trackId".to_string(), serde_json::Value::String(tid.to_string()));
-        }
-        if let Some(secs) = total_played_secs {
-            event.insert("totalPlayedSeconds".to_string(), serde_json::json!(secs));
-        }
-        let mut root = serde_json::Map::new();
-        root.insert("event".to_string(), serde_json::Value::Object(event));
-        if let Some(b) = batch_id.filter(|s| !s.is_empty()) {
-            root.insert("batchId".to_string(), serde_json::Value::String(b.to_string()));
-        }
-        root.insert(
-            "from".to_string(),
-            serde_json::Value::String("desktop_win-home-my_vibe-default".to_string()),
-        );
-        if let Ok(json) = serde_json::to_string(&serde_json::Value::Object(root)) {
+        if let Ok(json) = serde_json::to_string(&fb.to_json_value()) {
             let _ = self.http.post_json(&url, &json);
         }
     }
@@ -1751,8 +1949,63 @@ mod tests {
             ]
         );
         assert_eq!(
+            s.build_seeds_with_reshuffle("user:onyourwave", true),
+            vec![
+                "user:onyourwave",
+                "settingDiversity:discover",
+                "settingMoodEnergy:active",
+                "settingLanguage:russian",
+                "diversity:reshuffle",
+            ]
+        );
+        assert_eq!(
             WaveSettings::default().build_seeds("user:onyourwave"),
             vec!["user:onyourwave"]
         );
+        let parsed = WaveSettings::from_seeds(&[
+            "artist:10886466".into(),
+            "settingMoodEnergy:calm".into(),
+            "diversity:reshuffle".into(),
+        ]);
+        assert_eq!(parsed.0, "artist:10886466");
+        assert_eq!(parsed.1.mood_energy, "calm");
+        assert!(parsed.2);
+    }
+
+    #[test]
+    fn wave_session_feedback_matches_official_schema() {
+        let rs = WaveSessionFeedback::radio_started().to_json_value();
+        assert_eq!(rs["from"], WAVE_FEEDBACK_FROM);
+        assert!(rs.get("batchId").is_none());
+        assert_eq!(rs["event"]["type"], "radioStarted");
+        assert_eq!(rs["event"]["from"], WAVE_FEEDBACK_FROM);
+        assert!(rs["event"].get("trackId").is_none());
+
+        let tf = WaveSessionFeedback::track_event(
+            "trackFinished",
+            Some("batch-1".into()),
+            "123:456".into(),
+            Some(182.4567),
+            Some(185.0),
+        )
+        .to_json_value();
+        assert_eq!(tf["batchId"], "batch-1");
+        assert_eq!(tf["event"]["type"], "trackFinished");
+        assert_eq!(tf["event"]["trackId"], "123:456");
+        assert_eq!(tf["event"]["totalPlayedSeconds"], 182.457);
+        assert_eq!(tf["event"]["trackLengthSeconds"], 185.0);
+
+        let sk = WaveSessionFeedback::track_event(
+            "skip",
+            Some("batch-2".into()),
+            "999:111".into(),
+            Some(4.2),
+            Some(200.0),
+        )
+        .to_json_value();
+        assert_eq!(sk["batchId"], "batch-2");
+        assert_eq!(sk["event"]["type"], "skip");
+        assert_eq!(sk["event"]["totalPlayedSeconds"], 4.2);
+        assert!(sk["event"].get("trackLengthSeconds").is_none());
     }
 }
