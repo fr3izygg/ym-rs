@@ -23,5 +23,7 @@ jobs:
       - name: Run unit tests
         run: cargo test --verbose
 
-      - name: Build release binary
+      - name: Build release binary (static CRT)
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
         run: cargo build --release --locked

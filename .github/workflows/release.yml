@@ -31,7 +31,9 @@ jobs:
       - name: Run unit tests
         run: cargo test
 
-      - name: Build release executable
+      - name: Build release executable (static CRT — zero vcruntime dependency)
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
         run: cargo build --release --locked
 
       - name: Package release assets & SHA256
