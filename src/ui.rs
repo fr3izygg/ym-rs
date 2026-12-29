@@ -1449,7 +1449,7 @@ impl AppState {
 
     fn content_right(&self, w: i32) -> i32 {
         let drawer_w = if self.right_drawer != RightDrawer::None && w >= 920 {
-            326
+            360
         } else {
             0
         };
@@ -4852,8 +4852,20 @@ impl AppState {
         } else {
             "Моя волна"
         };
-        let hero_font = if wide_stage { self.gdi.font_mega_xl } else { self.gdi.font_mega };
-        let title_h = if wide_stage { 138 } else { 104 };
+        let hero_font = if wide_stage {
+            self.gdi.font_mega_xl
+        } else if stage_w >= 560 {
+            self.gdi.font_mega
+        } else {
+            self.gdi.font_hero
+        };
+        let title_h = if wide_stage {
+            138
+        } else if stage_w >= 560 {
+            104
+        } else {
+            64
+        };
         let title_y = stage_cy - (132.0 * scale.min(1.32)) as i32;
         draw_text(
             hdc,
@@ -5117,14 +5129,26 @@ impl AppState {
             (IconKind::Lyrics, "Текст", self.right_drawer == RightDrawer::Lyrics, Action::PlayerToggleLyrics),
             (IconKind::Eq, eq_lbl, eq_on, Action::OpenEqModal),
         ];
-        let pill_h_act = if wide_stage { 42 } else { 36 };
-        let eq_pw = if eq_lbl.len() > 2 { 108 } else if wide_stage { 82 } else { 68 };
+        let compact_pills = stage_w < 540;
+        let pill_h_act = if wide_stage { 42 } else if compact_pills { 34 } else { 36 };
+        let eq_pw = if eq_lbl.len() > 2 {
+            if compact_pills { 86 } else { 108 }
+        } else if wide_stage {
+            82
+        } else if compact_pills {
+            58
+        } else {
+            68
+        };
+        let pill_gap = if compact_pills { 6 } else { 10 };
         let pill_widths = if wide_stage {
             [134, 138, 122, 108, eq_pw]
+        } else if compact_pills {
+            [98, 104, 88, 76, eq_pw]
         } else {
             [114, 118, 104, 90, eq_pw]
         };
-        let total_pills_w: i32 = pill_widths.iter().sum::<i32>() + 40;
+        let total_pills_w: i32 = pill_widths.iter().sum::<i32>() + pill_gap * 4;
         let mut px = stage_cx - total_pills_w / 2;
         for (i, (ik, lbl, active, act)) in pill_defs.into_iter().enumerate() {
             let pw = pill_widths[i];
@@ -5140,21 +5164,21 @@ impl AppState {
             self.icons.draw(
                 hdc,
                 ik,
-                r.left + 19,
+                r.left + if compact_pills { 15 } else { 19 },
                 r.top + pill_h_act / 2,
-                if wide_stage { 17 } else { 15 },
+                if wide_stage { 17 } else if compact_pills { 13 } else { 15 },
                 if active { pal.black } else if ik == IconKind::Sparkles { pal.accent } else { C_TEXT },
             );
             draw_text(
                 hdc,
                 lbl,
-                RECT::new(r.left + 34, r.top, r.right - 8, r.bottom),
-                if wide_stage { self.gdi.font_nav } else { self.gdi.font_regular },
+                RECT::new(r.left + if compact_pills { 27 } else { 34 }, r.top, r.right - 6, r.bottom),
+                if wide_stage { self.gdi.font_nav } else if compact_pills { self.gdi.font_small } else { self.gdi.font_regular },
                 if active { pal.black } else { C_TEXT },
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE,
             );
             self.hits.push(HitZone { rect: r, action: act, hand: true });
-            px += pw + 10;
+            px += pw + pill_gap;
         }
 
         // 7. Official-Style Floating Top Volume Slider Popover above [🔊] button on "Моя волна"!
@@ -8331,9 +8355,10 @@ impl AppState {
         imgs_to_fetch: &mut Vec<(String, i32, bool)>,
     ) {
         let pal = self.pal();
-        let panel_w = 326;
+        let panel_w = 360;
         let x0 = w - panel_w;
-        let y_end = (h - BAR_H).max(0);
+        let show_bottom_bar = self.active_view != ActiveView::Home || self.immersive_open;
+        let y_end = if show_bottom_bar { (h - BAR_H).max(0) } else { h };
         fill_rect_color(hdc, RECT::new(x0, 0, w, y_end), pal.sidebar);
         fill_rect_color(hdc, RECT::new(x0, 0, x0 + 1, y_end), pal.border);
 
@@ -8451,24 +8476,67 @@ impl AppState {
             .find(|(_, l)| l.time_ms.map(|t| t <= pos_ms + 250).unwrap_or(false))
             .map(|(i, _)| i);
 
-        let line_h = if big { 42 } else { 32 };
+        let lines = self.lyrics_lines.clone();
+        let pad_x = 8;
+        let pad_y = if big { 9 } else { 6 };
+        let min_h = if big { 38 } else { 28 };
+        let text_w = (rx - lx - pad_x * 2).max(80);
+
+        // Measure exact multi-line wrapped height for every lyric line so long lines NEVER clip!
+        let mut row_ys: Vec<i32> = Vec::with_capacity(lines.len());
+        let mut row_hs: Vec<i32> = Vec::with_capacity(lines.len());
+        let mut total_h = 0i32;
+        for (i, line) in lines.iter().enumerate() {
+            let is_act = active_idx == Some(i);
+            let font = if is_act {
+                if big { self.gdi.font_lyric_big } else { self.gdi.font_lyric_active }
+            } else if big {
+                self.gdi.font_h2
+            } else {
+                self.gdi.font_regular
+            };
+            let measured = if line.text.trim().is_empty() {
+                min_h / 2
+            } else {
+                let mut calc = RECT::new(0, 0, text_w, 0);
+                let wide = to_wide(&line.text);
+                unsafe {
+                    let old_f = SelectObject(hdc, font);
+                    DrawTextW(
+                        hdc,
+                        wide.as_ptr(),
+                        (wide.len() as i32) - 1,
+                        &mut calc,
+                        DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT,
+                    );
+                    SelectObject(hdc, old_f);
+                }
+                (calc.bottom - calc.top + pad_y * 2).max(min_h)
+            };
+            row_ys.push(total_h);
+            row_hs.push(measured);
+            total_h += measured + if big { 6 } else { 4 };
+        }
+
         let view_h = (bottom - top).max(1);
+        let max_sc = (total_h - view_h).max(0);
         if let Some(ai) = active_idx {
-            let target = (ai as i32) * line_h - view_h / 3;
-            let max_sc = ((self.lyrics_lines.len() as i32) * line_h - view_h).max(0);
+            let target = row_ys[ai] + row_hs[ai] / 2 - view_h / 3;
             self.lyrics_scroll = target.clamp(0, max_sc);
+        } else {
+            self.lyrics_scroll = self.lyrics_scroll.clamp(0, max_sc);
         }
 
         let saved = unsafe { SaveDC(hdc) };
         unsafe { IntersectClipRect(hdc, lx, top, rx, bottom) };
 
-        let lines = self.lyrics_lines.clone();
         for (i, line) in lines.iter().enumerate() {
-            let ly = top + (i as i32) * line_h - self.lyrics_scroll;
-            if ly + line_h < top || ly > bottom {
+            let rh = row_hs[i];
+            let ly = top + row_ys[i] - self.lyrics_scroll;
+            if ly + rh < top || ly > bottom {
                 continue;
             }
-            let r = RECT::new(lx, ly, rx, ly + line_h);
+            let r = RECT::new(lx, ly, rx, ly + rh);
             let is_act = active_idx == Some(i);
             let is_past = active_idx.map(|a| i < a).unwrap_or(false);
             let hov = line.time_ms.is_some() && r.contains(self.mouse_x, self.mouse_y);
@@ -8496,10 +8564,10 @@ impl AppState {
             draw_text(
                 hdc,
                 &line.text,
-                RECT::new(r.left + 6, r.top, r.right - 6, r.bottom),
+                RECT::new(r.left + pad_x, r.top + pad_y, r.right - pad_x, r.bottom - pad_y),
                 font,
                 col,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
             );
             self.lyric_row_hits.push((r, line.text.clone()));
             if let Some(ms) = line.time_ms {
